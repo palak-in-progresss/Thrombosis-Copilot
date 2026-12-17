@@ -136,6 +136,7 @@ def test_settings_database_fields_and_lazy_non_connecting_engine(
     get_settings.cache_clear()
     try:
         monkeypatch.delenv("TC_DATABASE_URL", raising=False)
+        monkeypatch.delenv("TC_REQUIRE_PGVECTOR", raising=False)
         settings = get_settings()
         assert settings.database_url is None
         assert settings.require_pgvector is False
@@ -482,12 +483,16 @@ def test_component_version_registration_and_uniqueness(sqlite_session_factory) -
         )
 
 
-def test_alembic_offline_sql_and_sqlite_migration_lifecycle(tmp_path: Path) -> None:
+def test_alembic_offline_sql_and_sqlite_migration_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify Alembic offline PostgreSQL SQL generation and safe SQLite upgrade/downgrade."""
     ini_path = BACKEND_DIR / "alembic.ini"
     assert ini_path.exists()
 
     # 1. Offline PostgreSQL DDL rendering check (never connects to DB)
+    monkeypatch.delenv("TC_REQUIRE_PGVECTOR", raising=False)
     sql_buffer = StringIO()
     offline_cfg = AlembicConfig(str(ini_path), stdout=sql_buffer)
     command.upgrade(offline_cfg, "head", sql=True)
@@ -498,6 +503,17 @@ def test_alembic_offline_sql_and_sqlite_migration_lifecycle(tmp_path: Path) -> N
     assert "UUID" in rendered_sql
     assert "JSONB" in rendered_sql
     assert "pg_available_extensions" in rendered_sql
+    assert "CREATE EXTENSION IF NOT EXISTS vector" in rendered_sql
+
+    # Strict pgvector mode emits unconditional CREATE EXTENSION IF NOT EXISTS vector
+    monkeypatch.setenv("TC_REQUIRE_PGVECTOR", "true")
+    strict_sql_buffer = StringIO()
+    strict_offline_cfg = AlembicConfig(str(ini_path), stdout=strict_sql_buffer)
+    command.upgrade(strict_offline_cfg, "head", sql=True)
+    strict_rendered_sql = strict_sql_buffer.getvalue()
+    assert "CREATE EXTENSION IF NOT EXISTS vector" in strict_rendered_sql
+    assert "pg_available_extensions" not in strict_rendered_sql
+    monkeypatch.delenv("TC_REQUIRE_PGVECTOR", raising=False)
 
     # 2. Isolated SQLite migration upgrade & non-destructive downgrade guard
     sqlite_file = tmp_path / "alembic_test.db"
