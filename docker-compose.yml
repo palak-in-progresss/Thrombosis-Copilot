@@ -1,0 +1,40 @@
+services:
+  db:
+    image: pgvector/pgvector:0.8.7-pg16
+    container_name: thrombosis-copilot-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-thrombosis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-thrombosis_dev_only}
+      POSTGRES_DB: ${POSTGRES_DB:-thrombosis_copilot}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-thrombosis} -d ${POSTGRES_DB:-thrombosis_copilot}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: thrombosis-copilot-backend
+    environment:
+      TC_ENVIRONMENT: ${TC_ENVIRONMENT:-development}
+      TC_DATABASE_URL: postgresql://${POSTGRES_USER:-thrombosis}:${POSTGRES_PASSWORD:-thrombosis_dev_only}@db:5432/${POSTGRES_DB:-thrombosis_copilot}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

@@ -1,0 +1,198 @@
+name: Backend CI (Phase 2B.1 PostgreSQL + pgvector)
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend-checks:
+    name: Python 3.12, PostgreSQL 16 + pgvector 0.8.7, Migrations & Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg16
+        env:
+          POSTGRES_USER: tc_ci_user
+          POSTGRES_PASSWORD: tc_ci_password_only
+          POSTGRES_DB: thrombosis_copilot_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U tc_ci_user -d thrombosis_copilot_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      TC_ENVIRONMENT: ci
+      TC_HOST: "127.0.0.1"
+      TC_PORT: "8000"
+      TC_DATABASE_URL: postgresql+psycopg://tc_ci_user:tc_ci_password_only@127.0.0.1:5432/thrombosis_copilot_ci
+      TC_TEST_DATABASE_URL: postgresql+psycopg://tc_ci_user:tc_ci_password_only@127.0.0.1:5432/thrombosis_copilot_ci
+      TC_REQUIRE_PGVECTOR: "true"
+      TC_REQUIRE_POSTGRES_INTEGRATION: "true"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Verify dependency compatibility
+        run: pip check
+
+      - name: Run Ruff lint checks
+        run: ruff check --config backend/pyproject.toml backend/app backend/tests backend/alembic
+
+      - name: Wait for PostgreSQL 16 readiness and verify pgvector >= 0.8.2 availability
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+          import time
+          import psycopg
+
+          url = os.environ["TC_DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
+          for attempt in range(20):
+              try:
+                  with psycopg.connect(url, connect_timeout=3) as conn:
+                      with conn.cursor() as cur:
+                          cur.execute("SHOW server_version_num")
+                          pg_ver_num = int(cur.fetchone()[0])
+                          if pg_ver_num < 160000:
+                              raise RuntimeError(f"Expected PostgreSQL >= 16, got {pg_ver_num}")
+
+                          cur.execute(
+                              "SELECT name, default_version FROM pg_available_extensions WHERE name = 'vector'"
+                          )
+                          row = cur.fetchone()
+                          if not row:
+                              raise RuntimeError("pgvector extension not found in pg_available_extensions")
+                          ver_parts = tuple(int(p) for p in re.findall(r"\d+", str(row[1])))
+                          if ver_parts < (0, 8, 2) or ver_parts >= (1, 0, 0):
+                              raise RuntimeError(f"Unsupported pgvector version in image: {row[1]}")
+                          print(f"PostgreSQL ready (server_version_num={pg_ver_num}); pgvector available: {row[1]}")
+                          sys.exit(0)
+              except Exception as exc:
+                  print(f"Waiting for PostgreSQL ({attempt + 1}/20): {exc}")
+                  time.sleep(2)
+          sys.exit(1)
+          PY
+
+      - name: Verify Alembic offline SQL check
+        working-directory: backend
+        run: alembic upgrade head --sql > /dev/null
+
+      - name: Run Alembic migrations against clean PostgreSQL + pgvector database
+        working-directory: backend
+        run: |
+          alembic upgrade head
+          alembic current
+          python - <<'PY'
+          import os
+          import re
+          import psycopg
+
+          url = os.environ["TC_DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1)
+          with psycopg.connect(url) as conn:
+              with conn.cursor() as cur:
+                  cur.execute("SELECT extname, extversion FROM pg_extension WHERE extname = 'vector'")
+                  ext = cur.fetchone()
+                  assert ext is not None, "vector extension was not installed"
+                  ver_parts = tuple(int(p) for p in re.findall(r"\d+", str(ext[1])))
+                  assert (0, 8, 2) <= ver_parts < (1, 0, 0), f"Invalid installed pgvector version: {ext[1]}"
+                  print("Installed pgvector extension:", ext)
+                  cur.execute(
+                      """
+                      SELECT table_name FROM information_schema.tables
+                      WHERE table_schema = 'public'
+                      ORDER BY table_name
+                      """
+                  )
+                  tables = [r[0] for r in cur.fetchall()]
+                  print("Migrated tables:", tables)
+                  for expected in ("alembic_version", "audit_events", "component_versions", "synthetic_cases"):
+                      assert expected in tables, f"Missing expected table: {expected}"
+          PY
+
+      - name: Run PostgreSQL integration test suite (must execute with 0 skipped)
+        working-directory: backend
+        run: |
+          pytest -v -m postgres --strict-markers --junitxml=/tmp/pg-junit.xml
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          tree = ET.parse("/tmp/pg-junit.xml")
+          root = tree.getroot()
+          suite = root.find("testsuite") if root.tag == "testsuites" else root
+          tests = int(suite.attrib.get("tests", "0"))
+          skipped = int(suite.attrib.get("skipped", "0"))
+          failures = int(suite.attrib.get("failures", "0"))
+          errors = int(suite.attrib.get("errors", "0"))
+          print(f"PostgreSQL JUnit summary: tests={tests}, skipped={skipped}, failures={failures}, errors={errors}")
+          assert tests >= 5, f"Expected >= 5 PostgreSQL integration tests, ran {tests}"
+          assert skipped == 0, f"CI must not skip PostgreSQL integration tests (skipped={skipped})"
+          assert failures == 0 and errors == 0
+          PY
+
+      - name: Run unit/mock pytest suite (SQLite & contracts)
+        working-directory: backend
+        run: pytest -v -m "not postgres" --strict-markers
+
+      - name: Probe live HTTP /health and /ready against migrated PostgreSQL service
+        working-directory: backend
+        run: |
+          python - <<'PY'
+          import json
+          import subprocess
+          import sys
+          import time
+          import urllib.request
+
+          proc = subprocess.Popen(
+              [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+          )
+          failed = False
+          try:
+              for _ in range(30):
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=1) as r:
+                          health = json.loads(r.read().decode())
+                          assert r.status == 200 and health["status"] == "ok"
+                          break
+                  except Exception:
+                      time.sleep(0.3)
+              else:
+                  raise RuntimeError("Uvicorn server did not become live in time")
+
+              with urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=2) as r:
+                  ready = json.loads(r.read().decode())
+                  print("Live /ready response:", ready)
+                  assert r.status == 200
+                  assert ready["status"] == "ready"
+                  assert ready["database_status"] == "ok"
+                  assert ready["migration_status"] == "head"
+          except Exception:
+              failed = True
+              raise
+          finally:
+              proc.terminate()
+              out, _ = proc.communicate(timeout=5)
+              if failed and out:
+                  print("=== Uvicorn stdout/stderr diagnostics ===")
+                  print(out)
+          PY

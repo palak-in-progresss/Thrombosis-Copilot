@@ -1,0 +1,600 @@
+"""Real PostgreSQL 16 + pgvector (>= 0.8.2) runtime integration test suite.
+
+Execution rules:
+- Uses dedicated environment variable `TC_TEST_DATABASE_URL` (never SQLite fallback).
+- Locally skips with an explicit reason when `TC_TEST_DATABASE_URL` is unset.
+- Fails loudly in GitHub Actions or when `TC_REQUIRE_POSTGRES_INTEGRATION=true`.
+- Blocks non-CI connections to localhost:5432 to protect any pre-existing host PostgreSQL 18.
+- Uses synthetic test records only.
+"""
+
+from argparse import Namespace
+from collections.abc import Iterator
+import os
+import re
+import uuid
+
+from alembic import command
+from alembic.config import Config as AlembicConfig
+from alembic.runtime.migration import MigrationContext
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import Engine, inspect, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
+
+from app.audit import (
+    AppendOnlyAuditService,
+    AuditAppendOnlyViolationError,
+    AuditEventCreateInput,
+    AuditValidationError,
+    ComponentVersionCreateInput,
+    SyntheticCaseCreateInput,
+)
+from app.config import BACKEND_DIR, get_settings
+from app.db import (
+    create_db_engine,
+    create_session_factory,
+    get_expected_alembic_heads,
+    normalize_database_url,
+    reset_database_state,
+    transaction_scope,
+)
+from app.main import app
+from app.models import (
+    AuditEventRecord,
+    ComponentType,
+    ComponentVersionRecord,
+    SyntheticCaseRecord,
+)
+
+pytestmark = pytest.mark.postgres
+
+_DISPOSABLE_TEST_DB_RE = re.compile(
+    r"(?:^|_|-)(?:test|ci|scratch|ephemeral|tmp)(?:$|_|-)",
+    re.IGNORECASE,
+)
+_LOCAL_LOOPBACK_HOSTS = frozenset({"", "0.0.0.0", "127.0.0.1", "localhost", "::1"})
+
+
+def _is_truthy(raw: str | None) -> bool:
+    return (raw or "").strip().lower() in {"1", "true", "yes"}
+
+
+def _parse_semver(version_str: str) -> tuple[int, ...]:
+    parts = [int(token) for token in re.findall(r"\d+", version_str)]
+    if not parts:
+        raise ValueError(f"Could not parse numeric version from '{version_str}'.")
+    return tuple(parts)
+
+
+def assert_disposable_postgres_url(raw_url: str) -> str:
+    """Validate that a PostgreSQL test URL targets an isolated test/CI DB and never host PG 18."""
+    normalized = normalize_database_url(raw_url)
+    url_obj = make_url(normalized)
+    if url_obj.get_backend_name() != "postgresql":
+        pytest.fail(
+            f"TC_TEST_DATABASE_URL must target PostgreSQL, got backend '{url_obj.get_backend_name()}'."
+        )
+
+    db_name = (url_obj.database or "").strip()
+    if not db_name:
+        pytest.fail("TC_TEST_DATABASE_URL must specify an explicit PostgreSQL database name.")
+    if not _DISPOSABLE_TEST_DB_RE.search(db_name):
+        pytest.fail(
+            f"Refusing PostgreSQL test database '{db_name}': name must clearly identify a "
+            "disposable test/CI database (e.g., contain '_test' or '_ci')."
+        )
+
+    is_ci = _is_truthy(os.getenv("GITHUB_ACTIONS"))
+    host = (url_obj.host or "").strip().lower()
+    port = url_obj.port or 5432
+    if host in _LOCAL_LOOPBACK_HOSTS and port == 5432 and not is_ci:
+        pytest.fail(
+            "Refusing local host:5432 PostgreSQL target outside CI to protect pre-existing host "
+            "PostgreSQL 18. Use an isolated non-5432 PostgreSQL 16 + pgvector test instance."
+        )
+
+    return normalized
+
+
+def resolve_postgres_test_url() -> str:
+    """Resolve and validate TC_TEST_DATABASE_URL without falling back to SQLite."""
+    require_pg = _is_truthy(os.getenv("TC_REQUIRE_POSTGRES_INTEGRATION")) or _is_truthy(
+        os.getenv("GITHUB_ACTIONS")
+    )
+    raw_url = os.getenv("TC_TEST_DATABASE_URL", "").strip()
+
+    if not raw_url:
+        msg = (
+            "TC_TEST_DATABASE_URL is not configured; refusing silent SQLite fallback "
+            "or connection to host PostgreSQL 18."
+        )
+        if require_pg:
+            pytest.fail(msg)
+        pytest.skip(msg)
+
+    return assert_disposable_postgres_url(raw_url)
+
+
+def _alembic_config(db_url: str, *, x_args: list[str] | None = None) -> AlembicConfig:
+    assert_disposable_postgres_url(db_url)
+    cmd_opts = Namespace(x=x_args or [])
+    cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"), cmd_opts=cmd_opts)
+    cfg.set_main_option("sqlalchemy.url", db_url)
+    return cfg
+
+
+def _cleanup_synthetic_rows(engine: Engine, pg_url: str) -> None:
+    """Delete synthetic test records in FK-safe child-first order on validated test/CI DBs only."""
+    assert_disposable_postgres_url(pg_url)
+    with engine.begin() as conn:
+        insp = inspect(conn)
+        tables = set(insp.get_table_names(schema="public"))
+        if "audit_events" in tables:
+            conn.execute(text("DELETE FROM audit_events"))
+        if "synthetic_cases" in tables:
+            conn.execute(text("DELETE FROM synthetic_cases"))
+        if "component_versions" in tables:
+            conn.execute(text("DELETE FROM component_versions"))
+
+
+@pytest.fixture(scope="module")
+def pg_url() -> str:
+    """Resolve validated PostgreSQL integration URL once per module."""
+    return resolve_postgres_test_url()
+
+
+@pytest.fixture
+def pg_engine(pg_url: str) -> Iterator[Engine]:
+    """Yield an engine migrated to Alembic head with synthetic rows cleaned per test."""
+    engine = create_db_engine(pg_url)
+    try:
+        cfg = _alembic_config(pg_url, x_args=["require_pgvector=true"])
+        command.upgrade(cfg, "head")
+        _cleanup_synthetic_rows(engine, pg_url)
+        yield engine
+    finally:
+        _cleanup_synthetic_rows(engine, pg_url)
+        engine.dispose()
+
+
+def test_postgres_version_pgvector_and_alembic_migration_from_zero(pg_url: str) -> None:
+    """Verify PostgreSQL 16+, pgvector >= 0.8.2, and clean vs. idempotent Alembic migration."""
+    engine = create_db_engine(pg_url)
+    try:
+        with engine.connect() as conn:
+            pg_version_str = conn.execute(text("SELECT version()")).scalar_one()
+            server_version_num = int(
+                conn.execute(text("SHOW server_version_num")).scalar_one()
+            )
+            assert server_version_num >= 160000, f"Expected PostgreSQL >= 16, got '{pg_version_str}'"
+
+            avail = conn.execute(
+                text("SELECT name, default_version FROM pg_available_extensions WHERE name = 'vector'")
+            ).fetchone()
+            assert avail is not None, "pgvector extension missing from pg_available_extensions"
+            assert _parse_semver(str(avail[1])) >= (0, 8, 2), (
+                f"Expected pgvector default_version >= 0.8.2, got {avail[1]}"
+            )
+
+            existing_tables = set(inspect(conn).get_table_names(schema="public"))
+            had_alembic_version = "alembic_version" in existing_tables
+            vector_preexisting = (
+                conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")).scalar()
+                is not None
+            )
+
+        # Clearly distinguish a truly empty DB/schema from an already-migrated DB (e.g., post CI Step).
+        # Downgrade+re-upgrade tests idempotent schema lifecycle without claiming fresh extension install
+        # when pgvector already existed prior to this test.
+        if had_alembic_version:
+            _cleanup_synthetic_rows(engine, pg_url)
+            down_cfg = _alembic_config(pg_url, x_args=["allow_destructive_downgrade=true"])
+            command.downgrade(down_cfg, "base")
+
+        up_cfg = _alembic_config(pg_url, x_args=["require_pgvector=true"])
+        command.upgrade(up_cfg, "head")
+
+        with engine.connect() as conn:
+            ext_row = conn.execute(
+                text("SELECT extname, extversion FROM pg_extension WHERE extname = 'vector'")
+            ).fetchone()
+            assert ext_row is not None, "pgvector extension is not installed after alembic upgrade"
+            ext_ver = _parse_semver(str(ext_row[1]))
+            assert ext_ver >= (0, 8, 2) and ext_ver < (1, 0, 0), (
+                f"Expected installed pgvector in [0.8.2, 1.0.0), got '{ext_row[1]}'"
+            )
+            if not had_alembic_version and not vector_preexisting:
+                assert ext_ver >= (0, 8, 2)
+
+            current_heads = tuple(sorted(MigrationContext.configure(conn).get_current_heads()))
+            assert current_heads == get_expected_alembic_heads()
+
+            table_names = set(inspect(conn).get_table_names(schema="public"))
+            assert {
+                "alembic_version",
+                "synthetic_cases",
+                "audit_events",
+                "component_versions",
+            }.issubset(table_names)
+    finally:
+        engine.dispose()
+
+
+def test_postgres_native_uuid_jsonb_constraints_and_indexes(pg_engine: Engine) -> None:
+    """Verify native PostgreSQL UUID, JSONB, constraints, and index definitions at runtime."""
+    with pg_engine.connect() as conn:
+        col_rows = conn.execute(
+            text(
+                """
+                SELECT table_name, column_name, data_type
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name IN ('synthetic_cases', 'audit_events', 'component_versions')
+                """
+            )
+        ).fetchall()
+        col_types = {(t, c): dt for t, c, dt in col_rows}
+
+        assert col_types[("synthetic_cases", "id")] == "uuid"
+        assert col_types[("synthetic_cases", "created_at")] == "timestamp with time zone"
+        assert col_types[("audit_events", "id")] == "uuid"
+        assert col_types[("audit_events", "case_record_id")] == "uuid"
+        assert col_types[("audit_events", "structured_metadata")] == "jsonb"
+        assert col_types[("component_versions", "id")] == "uuid"
+        assert col_types[("component_versions", "structured_metadata")] == "jsonb"
+
+        index_rows = conn.execute(
+            text("SELECT tablename, indexname FROM pg_indexes WHERE schemaname = 'public'")
+        ).fetchall()
+        indexes = {(t, idx) for t, idx in index_rows}
+        assert ("synthetic_cases", "ix_synthetic_cases_synthetic_case_id") in indexes
+        assert ("synthetic_cases", "ix_synthetic_cases_canonical_input_sha256") in indexes
+        assert ("audit_events", "ix_audit_events_case_record_id") in indexes
+        assert ("audit_events", "ix_audit_events_case_record_id_event_ts") in indexes
+        assert ("component_versions", "ix_component_versions_component_type") in indexes
+
+        fk_def = conn.execute(
+            text(
+                """
+                SELECT pg_get_constraintdef(oid)
+                FROM pg_constraint
+                WHERE conname = 'fk_audit_events_case_record_id_synthetic_cases'
+                """
+            )
+        ).scalar_one()
+        assert "ON DELETE RESTRICT" in fk_def
+
+    # Native UUID + JSONB operator roundtrip
+    factory = create_session_factory(pg_engine)
+    service = AppendOnlyAuditService()
+    with transaction_scope(factory) as session:
+        case_row, event_row = service.create_case_with_audit_event(
+            session,
+            SyntheticCaseCreateInput(
+                synthetic_case_id="SYNTH-PG-JSONB-01",
+                canonical_input_sha256="a" * 64,
+                input_schema_version="0.1.0-wp5",
+                processing_status="completed_mock_evaluation",
+            ),
+            AuditEventCreateInput(
+                event_type="postgres_jsonb_probe",
+                input_hash="a" * 64,
+                output_hash="b" * 64,
+                synthetic_case_id="SYNTH-PG-JSONB-01",
+                structured_metadata={"nested": {"flag": True}, "pathway": "ash_topic6"},
+            ),
+        )
+        assert isinstance(case_row.id, uuid.UUID)
+        assert isinstance(event_row.id, uuid.UUID)
+
+        extracted = session.execute(
+            text("SELECT structured_metadata->'nested'->>'flag' FROM audit_events WHERE id = :eid"),
+            {"eid": event_row.id},
+        ).scalar_one()
+        assert extracted == "true"
+
+        ver_row = service.register_component_version(
+            session,
+            ComponentVersionCreateInput(
+                component_type=ComponentType.RULESET,
+                component_identifier="pg_ash_topic6_placeholder",
+                version_identifier="0.0.0-placeholder",
+                structured_metadata={"jsonb_verified": True},
+            ),
+        )
+        assert isinstance(ver_row.id, uuid.UUID)
+        assert ver_row.structured_metadata["jsonb_verified"] is True
+
+    # PostgreSQL CHECK constraints reject non-synthetic flag, invalid hash lengths, and invalid types
+    with pytest.raises(IntegrityError), transaction_scope(factory) as session:
+        session.add(
+            SyntheticCaseRecord(
+                synthetic_case_id="SYNTH-PG-BAD-BOOL",
+                is_synthetic_only=False,
+                canonical_input_sha256="c" * 64,
+                input_schema_version="0.1.0-wp5",
+                processing_status="completed_mock_evaluation",
+            )
+        )
+
+    with pytest.raises(IntegrityError), transaction_scope(factory) as session:
+        session.add(
+            SyntheticCaseRecord(
+                synthetic_case_id="SYNTH-PG-BAD-HASH",
+                is_synthetic_only=True,
+                canonical_input_sha256="too-short",
+                input_schema_version="0.1.0-wp5",
+                processing_status="completed_mock_evaluation",
+            )
+        )
+
+    with pytest.raises(IntegrityError), transaction_scope(factory) as session:
+        session.add(
+            AuditEventRecord(
+                event_type="bad_hash_probe",
+                input_hash="short-hash",
+                structured_metadata={},
+            )
+        )
+
+    with pytest.raises(IntegrityError), transaction_scope(factory) as session:
+        session.add(
+            AuditEventRecord(
+                event_type="bad_output_hash_probe",
+                input_hash="a" * 64,
+                output_hash="short-output-hash",
+                structured_metadata={},
+            )
+        )
+
+    with pytest.raises(IntegrityError), transaction_scope(factory) as session:
+        session.add(
+            ComponentVersionRecord(
+                component_type="invalid_component_type",
+                component_identifier="bad",
+                version_identifier="0.0.1",
+                structured_metadata={},
+            )
+        )
+
+    # PostgreSQL UNIQUE constraints reject duplicate synthetic_case_id and duplicate component version
+    with pytest.raises(IntegrityError), transaction_scope(factory) as session:
+        session.add(
+            SyntheticCaseRecord(
+                synthetic_case_id="SYNTH-PG-JSONB-01",
+                is_synthetic_only=True,
+                canonical_input_sha256="z" * 64,
+                input_schema_version="0.1.0-wp5",
+                processing_status="completed_mock_evaluation",
+            )
+        )
+
+    with pytest.raises(IntegrityError), transaction_scope(factory) as session:
+        session.add(
+            ComponentVersionRecord(
+                component_type=ComponentType.RULESET.value,
+                component_identifier="pg_ash_topic6_placeholder",
+                version_identifier="0.0.0-placeholder",
+                structured_metadata={},
+            )
+        )
+
+
+def test_postgres_on_delete_restrict_blocks_case_deletion(pg_engine: Engine) -> None:
+    """Confirm PostgreSQL rejects deleting a referenced SyntheticCaseRecord via ON DELETE RESTRICT."""
+    factory = create_session_factory(pg_engine)
+    service = AppendOnlyAuditService()
+
+    with transaction_scope(factory) as session:
+        case_row, event_row = service.create_case_with_audit_event(
+            session,
+            SyntheticCaseCreateInput(
+                synthetic_case_id="SYNTH-PG-RESTRICT-01",
+                canonical_input_sha256="d" * 64,
+                input_schema_version="0.1.0-wp5",
+                processing_status="completed_mock_evaluation",
+            ),
+            AuditEventCreateInput(
+                event_type="restrict_test_event",
+                input_hash="d" * 64,
+                synthetic_case_id="SYNTH-PG-RESTRICT-01",
+            ),
+        )
+        case_uuid = case_row.id
+        event_uuid = event_row.id
+
+    with pytest.raises(IntegrityError), transaction_scope(factory) as session:
+        session.execute(
+            text("DELETE FROM synthetic_cases WHERE id = :cid"),
+            {"cid": case_uuid},
+        )
+
+    with pytest.raises(IntegrityError), transaction_scope(factory) as session:
+        loaded_case = session.get(SyntheticCaseRecord, case_uuid)
+        assert loaded_case is not None
+        session.delete(loaded_case)
+
+    with transaction_scope(factory) as session:
+        assert session.get(SyntheticCaseRecord, case_uuid) is not None
+        assert session.get(AuditEventRecord, event_uuid) is not None
+
+
+def test_postgres_append_only_audit_and_atomic_rollback(pg_engine: Engine) -> None:
+    """Verify append-only protection and atomic rollback behavior against real PostgreSQL."""
+    factory = create_session_factory(pg_engine)
+    service = AppendOnlyAuditService()
+
+    with transaction_scope(factory) as session:
+        event_row = service.append_event(
+            session,
+            AuditEventCreateInput(
+                event_type="pg_append_only_initial",
+                input_hash="e" * 64,
+                output_hash="f" * 64,
+                model_identifier="mock-non-clinical-v0",
+                prompt_version="0.0.0-placeholder",
+            ),
+        )
+        event_uuid = event_row.id
+
+    with pytest.raises(AuditAppendOnlyViolationError):
+        service.update_event(event_uuid, event_type="tampered")
+    with pytest.raises(AuditAppendOnlyViolationError):
+        service.delete_event(event_uuid)
+
+    with pytest.raises(AuditAppendOnlyViolationError), transaction_scope(factory) as session:
+        loaded = service.get_event(session, event_uuid)
+        assert loaded is not None
+        loaded.event_type = "tampered_via_orm"
+
+    with pytest.raises(AuditAppendOnlyViolationError), transaction_scope(factory) as session:
+        loaded = service.get_event(session, event_uuid)
+        assert loaded is not None
+        session.delete(loaded)
+
+    with transaction_scope(factory) as session:
+        persisted = service.get_event(session, event_uuid)
+        assert persisted is not None
+        assert persisted.event_type == "pg_append_only_initial"
+
+    # Failed transaction after atomic create leaves zero partial rows in PostgreSQL
+    bad_case = SyntheticCaseCreateInput(
+        synthetic_case_id="SYNTH-PG-ROLLBACK-01",
+        canonical_input_sha256="1" * 64,
+        input_schema_version="0.1.0-wp5",
+        processing_status="completed_mock_evaluation",
+    )
+    bad_event = AuditEventCreateInput(
+        event_type="pg_rollback_event",
+        input_hash="1" * 64,
+        synthetic_case_id="SYNTH-PG-ROLLBACK-01",
+        structured_metadata={"raw_payload": {"forbidden": True}},
+    )
+    with pytest.raises(AuditValidationError), transaction_scope(factory) as session:
+        service.create_case_with_audit_event(session, bad_case, bad_event)
+
+    with pytest.raises(RuntimeError, match="downstream pg failure"), transaction_scope(factory) as s:
+        service.create_case_with_audit_event(
+            s,
+            bad_case,
+            AuditEventCreateInput(
+                event_type="pg_rollback_event",
+                input_hash="1" * 64,
+                synthetic_case_id="SYNTH-PG-ROLLBACK-01",
+            ),
+        )
+        raise RuntimeError("downstream pg failure")
+
+    with transaction_scope(factory) as session:
+        found = session.scalars(
+            select(SyntheticCaseRecord).where(
+                SyntheticCaseRecord.synthetic_case_id == "SYNTH-PG-ROLLBACK-01"
+            )
+        ).all()
+        assert found == []
+
+
+def test_postgres_health_and_readiness_endpoints(
+    pg_engine: Engine, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify /health and /ready (200 head, 503 unconfigured/unavailable/mismatch/multi-head) on PG."""
+    expected_head = ",".join(get_expected_alembic_heads())
+
+    reset_database_state()
+    get_settings.cache_clear()
+    try:
+        # 1. Valid migrated PostgreSQL -> /health 200 and /ready 200
+        monkeypatch.setenv("TC_DATABASE_URL", pg_url)
+        get_settings.cache_clear()
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+            r_ready = client.get("/ready")
+            assert r_ready.status_code == 200
+            body = r_ready.json()
+            assert body["status"] == "ready"
+            assert body["database_status"] == "ok"
+            assert body["migration_status"] == "head"
+            assert body["current_revision"] == expected_head
+
+        # 2. Unconfigured DB -> /health 200 and /ready 503
+        monkeypatch.delenv("TC_DATABASE_URL", raising=False)
+        get_settings.cache_clear()
+        reset_database_state()
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+            r_unconf = client.get("/ready")
+            assert r_unconf.status_code == 503
+            assert r_unconf.json()["database_status"] == "unconfigured"
+
+        # 3. Unreachable PostgreSQL -> /health 200 and /ready 503
+        monkeypatch.setenv("TC_DATABASE_URL", "postgresql://tc:secretpw@127.0.0.1:1/missing")
+        monkeypatch.setenv("TC_DATABASE_CONNECT_TIMEOUT_SECONDS", "1")
+        get_settings.cache_clear()
+        reset_database_state()
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+            r_down = client.get("/ready")
+            assert r_down.status_code == 503
+            assert r_down.json()["database_status"] == "unavailable"
+            assert "secretpw" not in r_down.json()["detail"]
+
+        # 4. Uninitialized (alembic_version absent), mismatch, and multiple Alembic heads on PG
+        monkeypatch.setenv("TC_DATABASE_URL", pg_url)
+        get_settings.cache_clear()
+        reset_database_state()
+        try:
+            with pg_engine.begin() as conn:
+                conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
+            with TestClient(app) as client:
+                r_uninit = client.get("/ready")
+                assert r_uninit.status_code == 503
+                body_uninit = r_uninit.json()
+                assert body_uninit["database_status"] == "ok"
+                assert body_uninit["migration_status"] == "uninitialized"
+
+            command.stamp(_alembic_config(pg_url), expected_head)
+
+            with pg_engine.begin() as conn:
+                conn.execute(text("UPDATE alembic_version SET version_num = 'wrong_pg_rev'"))
+            with TestClient(app) as client:
+                r_mismatch = client.get("/ready")
+                assert r_mismatch.status_code == 503
+                assert r_mismatch.json()["migration_status"] == "mismatch"
+
+            monkeypatch.setattr(
+                "app.db.session.get_expected_alembic_heads",
+                lambda: ("head_a", "head_b"),
+            )
+            with pg_engine.begin() as conn:
+                conn.execute(text("DELETE FROM alembic_version"))
+                conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('head_a')"))
+            with TestClient(app) as client:
+                r_multi_partial = client.get("/ready")
+                assert r_multi_partial.status_code == 503
+                assert r_multi_partial.json()["migration_status"] == "mismatch"
+                assert r_multi_partial.json()["current_revision"] == "head_a"
+
+            with pg_engine.begin() as conn:
+                conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('head_b')"))
+            with TestClient(app) as client:
+                r_multi_ok = client.get("/ready")
+                assert r_multi_ok.status_code == 200
+                assert r_multi_ok.json()["migration_status"] == "head"
+                assert r_multi_ok.json()["current_revision"] == "head_a,head_b"
+        finally:
+            with pg_engine.connect() as conn:
+                has_ver_table = "alembic_version" in set(inspect(conn).get_table_names(schema="public"))
+            if not has_ver_table:
+                command.stamp(_alembic_config(pg_url), expected_head)
+            else:
+                with pg_engine.begin() as conn:
+                    conn.execute(text("DELETE FROM alembic_version"))
+                    conn.execute(
+                        text("INSERT INTO alembic_version (version_num) VALUES (:head)"),
+                        {"head": expected_head},
+                    )
+    finally:
+        reset_database_state()
+        get_settings.cache_clear()

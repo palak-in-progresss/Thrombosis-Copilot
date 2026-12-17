@@ -1,0 +1,47 @@
+"""Database configuration, lifecycle, and SQLAlchemy base exports."""
+
+from app.db.base import JSON_METADATA_TYPE, NAMING_CONVENTION, Base
+from app.db.session import (
+    DatabaseConfigurationError,
+    DatabaseError,
+    DatabaseLifecycleManager,
+    DatabaseUnavailableError,
+    check_database_connection,
+    check_database_readiness,
+    create_db_engine,
+    create_session_factory,
+    get_database_manager,
+    get_db_session,
+    get_expected_alembic_head,
+    get_expected_alembic_heads,
+    managed_transaction,
+    mask_database_url,
+    normalize_database_url,
+    reset_database_state,
+    resolve_database_url,
+    transaction_scope,
+)
+
+__all__ = [
+    "Base",
+    "DatabaseConfigurationError",
+    "DatabaseError",
+    "DatabaseLifecycleManager",
+    "DatabaseUnavailableError",
+    "JSON_METADATA_TYPE",
+    "NAMING_CONVENTION",
+    "check_database_connection",
+    "check_database_readiness",
+    "create_db_engine",
+    "create_session_factory",
+    "get_database_manager",
+    "get_db_session",
+    "get_expected_alembic_head",
+    "get_expected_alembic_heads",
+    "managed_transaction",
+    "mask_database_url",
+    "normalize_database_url",
+    "reset_database_state",
+    "resolve_database_url",
+    "transaction_scope",
+]
