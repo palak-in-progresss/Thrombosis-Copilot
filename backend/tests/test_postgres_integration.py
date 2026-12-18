@@ -752,10 +752,14 @@ def test_postgres_b2_version_checksum_conflict_and_atomic_rollback(
     monkeypatch.setenv("TC_DATABASE_URL", pg_url)
     get_settings.cache_clear()
     try:
-        with TestClient(app) as client:
+        with TestClient(app, base_url="https://testserver") as client:
+            csrf_headers = _login_pg_client(
+                client, pg_engine, username="pg_conflict_reviewer"
+            )
             resp = client.post(
                 "/api/v1/evaluations",
                 json=_b2_pg_payload(case_id="SYNTH-PG-CONFLICT-01"),
+                headers=csrf_headers,
             )
             assert resp.status_code == 409
 
@@ -910,10 +914,10 @@ def test_postgres_b2_db_unavailability_and_concurrency_behaviour(
                 ).status_code
                 == 401
             )
+            client.cookies.set("tc_session", "dummy-session-token-for-db-outage-check")
             r_down = client.post(
                 "/api/v1/evaluations",
                 json=_b2_pg_payload(case_id="SYNTH-PG-503"),
-                cookies={"tc_session": "dummy-session-token-for-db-outage-check"},
             )
             assert r_down.status_code == 503
             assert "pg_secret_pw" not in r_down.json()["detail"]
@@ -1020,13 +1024,14 @@ def test_postgres_auth_session_lifecycle_csrf_and_audit(
 
             # Logout revokes session & blocks cookie replay
             assert client.post("/api/v1/auth/logout", headers=csrf_headers).status_code == 200
-            assert (
-                client.get(
-                    f"/api/v1/evaluations/{r_eval.json()['audit_event_id']}",
-                    cookies={"tc_session": raw_cookie},
-                ).status_code
-                == 401
-            )
+            with TestClient(app, base_url="https://testserver") as replay_client:
+                replay_client.cookies.set("tc_session", raw_cookie)
+                assert (
+                    replay_client.get(
+                        f"/api/v1/evaluations/{r_eval.json()['audit_event_id']}"
+                    ).status_code
+                    == 401
+                )
 
             with create_session_factory(pg_engine)() as session:
                 events = session.execute(select(AuthAuditEventRecord)).scalars().all()
