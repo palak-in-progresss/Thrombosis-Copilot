@@ -74,6 +74,8 @@ Synthetic Intake (known / unknown / not_applicable)
 ├── docs/
 │   ├── frontend_api_contract.md          # Complete React + TypeScript + Vite integration contract
 │   ├── deployment_contract.md            # Runtime, env var, DB, readiness & CI contract
+│   ├── demo_script.md                    # Reproducible synthetic end-to-end demo script (M8)
+│   ├── reviewer_packet.md                # Structured 5-topic clinician review packet & sign-off (M8)
 │   ├── limitations.md                    # Deliberate Prototype v0.1 limitations statement
 │   ├── prototype_readiness_statement.md  # Verified vs partial vs pending milestone ledger
 │   ├── intended_use.md                   # Phase 0 intended-use & research boundary
@@ -82,7 +84,7 @@ Synthetic Intake (known / unknown / not_applicable)
 │   ├── review_protocol.md                # WP7 clinician review protocol
 │   ├── phase1/                           # WP1–WP9 clinical & workflow specifications
 │   └── phase2/                           # Phase 2 architecture, audits, & failure-injection matrix CSV
-├── frontend/                             # Reserved for external React + TypeScript + Vite UI (M7)
+├── frontend/                             # React + TypeScript + Vite + Tailwind reviewer workspace (M7)
 ├── docker-compose.yml                    # Legacy reference placeholder (unused in Docker-independent workflow)
 └── README.md
 ```
@@ -140,7 +142,25 @@ From the repository root or `backend/`:
 ```
 
 - When `TC_TEST_DATABASE_URL` is unset locally, the 9 PostgreSQL integration tests in [test_postgres_integration.py](backend/tests/test_postgres_integration.py) **skip cleanly** without falling back to SQLite or touching any host PostgreSQL 18 instance.
-- To execute PostgreSQL integration tests directly, set `TC_TEST_DATABASE_URL` to an isolated test/CI database and `TC_REQUIRE_POSTGRES_INTEGRATION=true` (also executed automatically with zero skips in [ci.yml](.github/workflows/ci.yml)).
+- To execute PostgreSQL integration tests directly, set `TC_TEST_DATABASE_URL` to an isolated test/CI database and `TC_REQUIRE_POSTGRES_INTEGRATION=true` (verified remotely in GitHub Actions run `50274087403` on commit `dbc543b3e697440a0d7192837da39f8b5eae5198` with `124` non-PostgreSQL tests + `9/9` PostgreSQL 16/`pgvector 0.8.7` tests passing and live `/health` + `/ready` `200`). Never equate local SQLite runs with PostgreSQL 16 verification.
+
+---
+
+## Frontend Setup (React + TypeScript + Vite, M7)
+
+From `frontend/` (see [frontend/README.md](frontend/README.md) for workspace details):
+
+```powershell
+cd frontend
+npm ci
+npm run typecheck
+npm run lint
+npm run test
+npm run build
+npm run dev
+```
+
+With the backend running on `http://127.0.0.1:8000`, Vite serves the reviewer workspace at `http://127.0.0.1:5173` and proxies `/api`, `/health`, and `/ready` to the FastAPI backend.
 
 ---
 
@@ -148,15 +168,17 @@ From the repository root or `backend/`:
 
 - **Health & Readiness:** `GET /`, `GET /health`, `GET /ready`
 - **Pipeline & Audit:** `POST /api/v1/cases/evaluate` (stateless legacy), `POST /api/v1/evaluations` (persisted), `GET /api/v1/evaluations/{audit_event_id}` (reconstructed), `GET /api/v1/cases/{synthetic_case_id}`, `GET /api/v1/cases/{synthetic_case_id}/audit`
-- **Frontend Contract & Synthetic Demo Payloads:** Complete React + TypeScript integration rules and validated JSON request/response examples covering `completed_mock_only`, `blocked_missing_data`, `refused`, and `degraded` are documented in [frontend_api_contract.md](docs/frontend_api_contract.md). Synthetic research corpus & mini-eval fixtures live in [minimal_cat_corpus.json](data/corpus/minimal_cat_corpus.json) and [m6_retrieval_eval_set.json](data/corpus/m6_retrieval_eval_set.json).
+- **Frontend Contract & Synthetic Demo Payloads:** Complete React + TypeScript integration rules and validated JSON request/response examples covering `completed_mock_only`, `blocked_missing_data`, `refused`, and `degraded` are documented in [frontend_api_contract.md](docs/frontend_api_contract.md) and walked through step-by-step in [demo_script.md](docs/demo_script.md). Synthetic research corpus & mini-eval fixtures live in [minimal_cat_corpus.json](data/corpus/minimal_cat_corpus.json) and [m6_retrieval_eval_set.json](data/corpus/m6_retrieval_eval_set.json).
 
 ---
 
 ## Key Documentation & Governance References
 
+- **Reproducible Synthetic Demo Script (M8):** [demo_script.md](docs/demo_script.md)
+- **Clinician Reviewer Packet (M8):** [reviewer_packet.md](docs/reviewer_packet.md)
 - **Limitations & Non-Clinical Boundaries:** [limitations.md](docs/limitations.md)
 - **Milestone Readiness Statement:** [prototype_readiness_statement.md](docs/prototype_readiness_statement.md)
-- **Frontend Integration Contract (M7 Handoff):** [frontend_api_contract.md](docs/frontend_api_contract.md)
+- **Frontend Integration Contract (M7):** [frontend_api_contract.md](docs/frontend_api_contract.md) and [frontend/README.md](frontend/README.md)
 - **Deployment & Ops Contract (M5):** [deployment_contract.md](docs/deployment_contract.md)
 - **Failure-Injection Traceability Matrix (M3):** [phase2b1_failure_injection_matrix.csv](docs/phase2/phase2b1_failure_injection_matrix.csv)
 - **Clinical & Evidence Governance (Phase 0 / 1):** [intended_use.md](docs/intended_use.md), [scope_decision.md](docs/scope_decision.md), [regulatory_notes.md](docs/regulatory_notes.md), [review_protocol.md](docs/review_protocol.md)
