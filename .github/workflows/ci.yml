@@ -44,6 +44,43 @@ jobs:
         working-directory: backend
         run: pytest -v -m "not postgres" --strict-markers -r s
 
+      - name: Run dedicated authentication and security test suite
+        working-directory: backend
+        run: pytest -v tests/test_auth_and_security.py --strict-markers
+
+  frontend-checks:
+    name: Node 22, Frontend Typecheck, Lint, Tests & Production Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run TypeScript check
+        run: npm run typecheck
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run frontend unit & security tests
+        run: npm run test
+
+      - name: Verify Vite production build
+        run: npm run build
+
   postgres-integration:
     name: PostgreSQL 16 + pgvector 0.8.7 Integration Tests (Zero Skips Enforced)
     runs-on: ubuntu-latest
@@ -71,6 +108,7 @@ jobs:
       TC_TEST_DATABASE_URL: postgresql+psycopg://tc_ci_user:tc_ci_password_only@127.0.0.1:5432/thrombosis_copilot_ci
       TC_REQUIRE_PGVECTOR: "true"
       TC_REQUIRE_POSTGRES_INTEGRATION: "true"
+      TC_EXPOSE_PUBLIC_READINESS_DETAILS: "true"
 
     steps:
       - name: Checkout repository
@@ -124,7 +162,7 @@ jobs:
           sys.exit(1)
           PY
 
-      - name: Run PostgreSQL integration test suite (all 9 tests mandatory, zero skips)
+      - name: Run PostgreSQL integration test suite (all 10 tests mandatory, zero skips)
         working-directory: backend
         run: |
           rm -f "${RUNNER_TEMP}/pg-junit.xml"
@@ -154,7 +192,7 @@ jobs:
               f"PostgreSQL JUnit summary: suites={len(suites)}, tests={tests}, "
               f"skipped={skipped}, skipped_nodes={skipped_nodes}, failures={failures}, errors={errors}"
           )
-          assert tests == 9, f"Expected exactly 9 PostgreSQL integration tests, got {tests}"
+          assert tests == 10, f"Expected exactly 10 PostgreSQL integration tests, got {tests}"
           assert skipped == 0 and skipped_nodes == 0, (
               f"CI must not skip PostgreSQL integration tests (skipped={skipped}, nodes={skipped_nodes})"
           )
@@ -191,7 +229,15 @@ jobs:
                   )
                   tables = [r[0] for r in cur.fetchall()]
                   print("Migrated tables:", tables)
-                  for expected in ("alembic_version", "audit_events", "component_versions", "synthetic_cases"):
+                  for expected in (
+                      "alembic_version",
+                      "audit_events",
+                      "auth_audit_events",
+                      "component_versions",
+                      "synthetic_cases",
+                      "user_sessions",
+                      "users",
+                  ):
                       assert expected in tables, f"Missing expected table: {expected}"
           PY
 

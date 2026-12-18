@@ -30,8 +30,8 @@ class ReadinessResponse(BaseModel):
     service: str
     version: str
     environment: str
-    database_status: Literal["ok", "unconfigured", "unavailable", "skipped"]
-    migration_status: Literal["head", "mismatch", "uninitialized", "unknown", "skipped"]
+    database_status: Literal["ok", "unconfigured", "unavailable", "skipped", "redacted"]
+    migration_status: Literal["head", "mismatch", "uninitialized", "unknown", "skipped", "redacted"]
     pgvector_status: Literal[
         "ok",
         "missing",
@@ -39,6 +39,7 @@ class ReadinessResponse(BaseModel):
         "unsupported_dialect",
         "skipped",
         "unknown",
+        "redacted",
     ] = "skipped"
     pgvector_version: str | None = None
     current_revision: str | None = None

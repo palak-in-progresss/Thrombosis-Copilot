@@ -48,7 +48,7 @@ Synthetic Intake (known / unknown / not_applicable)
 ├── .github/workflows/ci.yml              # GitHub Actions CI (non-PG checks + PG16/pgvector 0.8.7 suite)
 ├── .env.example                          # Non-secret environment template (TC_* variables)
 ├── backend/
-│   ├── alembic/                          # Alembic database migrations (head: 20261217_0001)
+│   ├── alembic/                          # Alembic database migrations (head: 20261218_0002)
 │   ├── app/
 │   │   ├── api/                          # FastAPI routes: /, /health, /ready, /cases/*, /evaluations/*
 │   │   ├── audit/                        # Allowlist snapshot, append-only service, read-only reconstruction
@@ -106,21 +106,26 @@ python -m venv backend\.venv
 *(Linux/macOS: `python3.12 -m venv backend/.venv && backend/.venv/bin/python -m pip install -r backend/requirements.txt`.)*
 
 ### 2. Environment Configuration
-Copy `.env.example` to `.env` (never commit `.env` or real credentials) or export `TC_*` environment variables directly. See [deployment_contract.md](docs/deployment_contract.md) for all **27** `Settings` variables and defaults, including:
+Copy `.env.example` to `.env` (never commit `.env` or real credentials) or export `TC_*` environment variables directly. See [deployment_contract.md](docs/deployment_contract.md) for all **41** `Settings` variables and defaults, including:
 - `TC_DATABASE_URL` (`postgresql+psycopg://...`)
 - `TC_REQUIRE_PGVECTOR=true` (enforces `vector >= 0.8.2, < 1.0.0` during migration and `GET /ready`)
+- `TC_AUTH_SESSION_COOKIE_SECURE=false` in `.env.example` for local HTTP (`http://127.0.0.1:5173`), defaulting to `true` in code for hosted HTTPS deployments (`Vercel` + `Render`)
+- `TC_AUTH_TRUSTED_ORIGINS` (exact allowed frontend origins, e.g., `http://127.0.0.1:5173` locally or `https://<app>.vercel.app` behind [vercel.json](vercel.json) rewrites without enabling CORS)
+- `TC_CORS_ALLOWED_ORIGINS=` (empty for same-origin Vercel/Vite rewrites)
+- `TC_ENABLE_API_DOCS=false` and `TC_EXPOSE_PUBLIC_READINESS_DETAILS=false` (restrict unauthenticated schema/revision discovery in hosted deployments)
 - `TC_ENABLE_MOCK_PIPELINE_ONLY=true`
 - `TC_ENABLE_LICENSED_CORPUS_RETRIEVAL=false` (set `true` to enable verified-only `SRC-ADD-008` BM25 retrieval)
 - `TC_ENABLE_CLINICAL_RULES_EXECUTION=false`
 - `TC_ENABLE_EXTERNAL_LLM_CALLS=false`
 
-### 3. Database & Migrations (PostgreSQL 16 + `pgvector >= 0.8.2`)
-Point `TC_DATABASE_URL` to an isolated PostgreSQL 16 instance with `pgvector` (`0.8.7` tested target) and run migrations prior to starting the API:
+### 3. Database, Migrations & Initial Authorised User Provisioning (PostgreSQL 16 + `pgvector >= 0.8.2`)
+Point `TC_DATABASE_URL` to an isolated PostgreSQL 16 instance with `pgvector` (`0.8.7` tested target), apply migrations (`20261218_0002` head), and provision an authorised demo operator account (no public registration endpoint exists):
 
 ```powershell
 cd backend
 .\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe -m alembic current
+.\.venv\Scripts\python.exe -m app.auth.cli provision-user --username demo_reviewer
 ```
 
 ### 4. Start the API Server
@@ -130,7 +135,7 @@ From `backend/`:
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Interactive OpenAPI docs are served at `http://127.0.0.1:8000/docs`.
+Interactive OpenAPI docs (`/docs`, `/redoc`, `/openapi.json`) are disabled by default (`TC_ENABLE_API_DOCS=false`); set `TC_ENABLE_API_DOCS=true` only when local interactive schema exploration is needed.
 
 ### 5. Running Tests & Static Checks
 From the repository root or `backend/`:
@@ -141,8 +146,9 @@ From the repository root or `backend/`:
 .\backend\.venv\Scripts\python.exe -m pytest backend/tests -v -rs
 ```
 
-- When `TC_TEST_DATABASE_URL` is unset locally, the 9 PostgreSQL integration tests in [test_postgres_integration.py](backend/tests/test_postgres_integration.py) **skip cleanly** without falling back to SQLite or touching any host PostgreSQL 18 instance.
-- To execute PostgreSQL integration tests directly, set `TC_TEST_DATABASE_URL` to an isolated test/CI database and `TC_REQUIRE_POSTGRES_INTEGRATION=true` (verified remotely in GitHub Actions run `50274087403` on commit `dbc543b3e697440a0d7192837da39f8b5eae5198` with `124` non-PostgreSQL tests + `9/9` PostgreSQL 16/`pgvector 0.8.7` tests passing and live `/health` + `/ready` `200`). Never equate local SQLite runs with PostgreSQL 16 verification.
+- When `TC_TEST_DATABASE_URL` is unset locally, the **10** PostgreSQL integration tests in [test_postgres_integration.py](backend/tests/test_postgres_integration.py) **skip cleanly** without falling back to SQLite or touching any host PostgreSQL 18 instance.
+- To execute PostgreSQL integration tests directly, set `TC_TEST_DATABASE_URL` to an isolated test/CI database and `TC_REQUIRE_POSTGRES_INTEGRATION=true` (prior baseline commit `dbc543b3e697440a0d7192837da39f8b5eae5198` passed `9/9` PG16/`pgvector 0.8.7` tests in CI run `50274087403`; the new auth & remediation changes require CI execution against `10/10` PG integration tests). Never equate local SQLite runs with PostgreSQL 16 verification.
+- **Rate limiting across Vercel → Render Free:** When `TC_AUTH_TRUST_PROXY_HEADERS=true`, individual client IP is treated as unavailable (`None`) to prevent both client-spoofed `X-Forwarded-For` bypasses and shared Vercel egress IP lockouts; login throttling relies on IP-independent per-normalized-username and global sliding windows in process memory (which reset upon Render Free instance spin-down/restart and are not distributed across multiple replicas).
 
 ---
 
@@ -167,7 +173,8 @@ With the backend running on `http://127.0.0.1:8000`, Vite serves the reviewer wo
 ## API Overview & Synthetic Demo Data
 
 - **Health & Readiness:** `GET /`, `GET /health`, `GET /ready`
-- **Pipeline & Audit:** `POST /api/v1/cases/evaluate` (stateless legacy), `POST /api/v1/evaluations` (persisted), `GET /api/v1/evaluations/{audit_event_id}` (reconstructed), `GET /api/v1/cases/{synthetic_case_id}`, `GET /api/v1/cases/{synthetic_case_id}/audit`
+- **Authentication (Server-Side Opaque Cookies + `X-CSRF-Token`):** `POST /api/v1/auth/login`, `GET /api/v1/auth/session`, `POST /api/v1/auth/logout` (no public registration; initial user provisioned via `python -m app.auth.cli provision-user`)
+- **Pipeline & Audit (Authenticated):** `POST /api/v1/cases/evaluate` (stateless walking skeleton), `POST /api/v1/evaluations` (persisted), `GET /api/v1/evaluations/{audit_event_id}` (reconstructed), `GET /api/v1/cases/{synthetic_case_id}`, `GET /api/v1/cases/{synthetic_case_id}/audit`
 - **Frontend Contract & Synthetic Demo Payloads:** Complete React + TypeScript integration rules and validated JSON request/response examples covering `completed_mock_only`, `blocked_missing_data`, `refused`, and `degraded` are documented in [frontend_api_contract.md](docs/frontend_api_contract.md) and walked through step-by-step in [demo_script.md](docs/demo_script.md). Synthetic research corpus & mini-eval fixtures live in [minimal_cat_corpus.json](data/corpus/minimal_cat_corpus.json) and [m6_retrieval_eval_set.json](data/corpus/m6_retrieval_eval_set.json).
 
 ---

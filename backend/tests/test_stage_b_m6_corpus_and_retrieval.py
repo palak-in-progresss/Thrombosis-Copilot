@@ -13,6 +13,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import Settings
 from app.db import Base, create_db_engine, create_session_factory, get_db_session
 from app.main import app
+from tests.auth_helpers import apply_test_auth_override
 from app.orchestration import (
     PipelineDisposition,
     UnsafeConfigurationError,
@@ -313,6 +314,7 @@ def test_factory_translates_corpus_ingestion_error_to_unsafe_configuration(
     engine = _sqlite_engine()
     _, dep = _override_db(engine)
     app.dependency_overrides[get_db_session] = dep
+    apply_test_auth_override(app)
     get_settings.cache_clear()
     monkeypatch.setenv("TC_ENABLE_LICENSED_CORPUS_RETRIEVAL", "true")
     get_settings.cache_clear()
@@ -362,6 +364,7 @@ def test_orchestration_and_persistence_compatibility_with_licensed_corpus(
     engine = _sqlite_engine()
     _, dep = _override_db(engine)
     app.dependency_overrides[get_db_session] = dep
+    apply_test_auth_override(app)
 
     payload = {
         "synthetic_case_id": "SYNTH-M6-ORCH-01",

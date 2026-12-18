@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends
 
 from app.audit import build_case_audit_metadata
+from app.auth.dependencies import require_authenticated_session, require_csrf_protection
 from app.config import Settings, get_settings
 from app.rag import run_mock_retrieval
 from app.rules import (
@@ -22,6 +23,10 @@ router = APIRouter(prefix="/api/v1/cases", tags=["cases"])
     "/evaluate",
     response_model=SyntheticCaseEvaluationResponse,
     summary="Evaluate synthetic case through non-clinical walking skeleton",
+    dependencies=[
+        Depends(require_authenticated_session),
+        Depends(require_csrf_protection),
+    ],
 )
 def evaluate_synthetic_case(
     request: SyntheticCaseRequest,

@@ -13,7 +13,7 @@ export interface SystemStatusSnapshot {
   refresh: () => void;
 }
 
-export function useSystemStatus(): SystemStatusSnapshot {
+export function useSystemStatus(enabled = true): SystemStatusSnapshot {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [readiness, setReadiness] = useState<ReadinessResponse | null>(null);
   const [readinessHttpStatus, setReadinessHttpStatus] = useState<number | null>(null);
@@ -28,6 +28,10 @@ export function useSystemStatus(): SystemStatusSnapshot {
   }, []);
 
   useEffect(() => {
+    if (!enabled) {
+      setLoading(false);
+      return;
+    }
     const controller = new AbortController();
     let active = true;
 
@@ -77,7 +81,7 @@ export function useSystemStatus(): SystemStatusSnapshot {
       active = false;
       controller.abort();
     };
-  }, [tick]);
+  }, [enabled, tick]);
 
   return {
     health,

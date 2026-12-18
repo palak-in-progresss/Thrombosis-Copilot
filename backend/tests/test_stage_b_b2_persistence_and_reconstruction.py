@@ -16,6 +16,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 import pytest
+from tests.auth_helpers import apply_test_auth_override
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
@@ -189,6 +190,7 @@ def test_api_persist_and_reconstruct_all_dispositions_plus_history() -> None:
     engine = _make_sqlite_engine()
     factory, override_db = _override_session_factory(engine)
     app.dependency_overrides[get_db_session] = override_db
+    apply_test_auth_override(app)
     try:
         with TestClient(app) as client:
             payload = _case_payload(case_id="SYNTH-B2-PERSIST-01")
@@ -259,6 +261,7 @@ def test_historical_reconstruction_does_not_reexecute_when_active_versions_chang
     engine = _make_sqlite_engine()
     factory, override_db = _override_session_factory(engine)
     app.dependency_overrides[get_db_session] = override_db
+    apply_test_auth_override(app)
     reset_database_state()
     get_settings.cache_clear()
     try:
@@ -317,6 +320,7 @@ def test_version_checksum_conflict_and_atomic_rollback() -> None:
     engine = _make_sqlite_engine()
     factory, override_db = _override_session_factory(engine)
     app.dependency_overrides[get_db_session] = override_db
+    apply_test_auth_override(app)
     try:
         # Seed a conflicting ruleset checksum for the default ruleset version identifier
         meta = MockRulesEngine(mode="not_configured").ruleset_metadata()
@@ -386,6 +390,7 @@ def test_tamper_detection_fails_closed_on_hash_metadata_and_version_drift() -> N
     engine = _make_sqlite_engine()
     factory, override_db = _override_session_factory(engine)
     app.dependency_overrides[get_db_session] = override_db
+    apply_test_auth_override(app)
     try:
         with TestClient(app) as client:
             # Persist 3 separate clean events to tamper independently via direct SQL
@@ -463,6 +468,7 @@ def test_db_unavailability_and_commit_failure_return_503_without_leaking_secrets
     """Missing DB URL, unreachable DB, and commit-time OperationalError return 503 safely."""
     reset_database_state()
     get_settings.cache_clear()
+    apply_test_auth_override(app)
     try:
         # 1. Unconfigured DB URL
         monkeypatch.delenv("TC_DATABASE_URL", raising=False)
@@ -515,6 +521,7 @@ def test_db_unavailability_and_commit_failure_return_503_without_leaking_secrets
             assert "Traceback" not in detail_commit
         engine.dispose()
     finally:
+        app.dependency_overrides.clear()
         reset_database_state()
         get_settings.cache_clear()
 

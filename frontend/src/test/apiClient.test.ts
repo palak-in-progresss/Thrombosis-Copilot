@@ -162,4 +162,78 @@ describe("API client", () => {
       status: null,
     });
   });
+
+  it("includes credentials and X-CSRF-Token on state-changing requests and handles 401/403/429", async () => {
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const client = createApiClient({
+      baseUrl: "",
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        calls.push({ url, init });
+        if (url.endsWith("/api/v1/auth/login")) {
+          return jsonResponse(
+            {
+              authenticated: true,
+              user: { user_id: TEST_UUID_1, username: "demo", role: "research_reviewer" },
+              csrf_token: "csrf-xyz",
+              expires_at: "2026-12-19T00:00:00Z",
+              research_notice: "Research prototype only.",
+            },
+            200,
+          );
+        }
+        if (url.endsWith("/api/v1/evaluations")) {
+          return jsonResponse(makeMockEvaluationResponse(), 200);
+        }
+        if (url.endsWith("/api/v1/auth/logout")) {
+          return jsonResponse({ authenticated: false, detail: "Signed out." }, 200);
+        }
+        return jsonResponse({ detail: "Unexpected" }, 404);
+      },
+    });
+
+    await client.login("demo", "Long-Password-1234!");
+    expect(client.getCsrfToken()).toBe("csrf-xyz");
+    const evalPayload = buildSyntheticCasePayload(SYNTHETIC_PRESETS[0].apply("03"));
+    await client.evaluateCase(evalPayload);
+    await client.logout();
+    expect(client.getCsrfToken()).toBeNull();
+
+    expect(calls[0].init?.credentials).toBe("include");
+    expect((calls[1].init?.headers as Record<string, string>)["X-CSRF-Token"]).toBe(
+      "csrf-xyz",
+    );
+    expect((calls[2].init?.headers as Record<string, string>)["X-CSRF-Token"]).toBe(
+      "csrf-xyz",
+    );
+
+    const onUnauthorized = vi.fn();
+    const errClient = createApiClient({
+      baseUrl: "",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/cases/SYNTH-1")) {
+          return jsonResponse({ detail: "Authentication required." }, 401);
+        }
+        if (url.endsWith("/api/v1/evaluations")) {
+          return jsonResponse({ detail: "CSRF verification failed." }, 403);
+        }
+        return jsonResponse({ detail: "Too many authentication attempts." }, 429);
+      },
+    });
+    errClient.setUnauthorizedHandler(onUnauthorized);
+    await expect(errClient.getPersistedCase("SYNTH-1")).rejects.toMatchObject({
+      code: "UNAUTHORIZED",
+      status: 401,
+    });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    await expect(errClient.evaluateCase(evalPayload)).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      status: 403,
+    });
+    await expect(errClient.login("demo", "bad")).rejects.toMatchObject({
+      code: "RATE_LIMITED",
+      status: 429,
+    });
+  });
 });

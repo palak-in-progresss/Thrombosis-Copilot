@@ -10,8 +10,14 @@ from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import text
 
+from app.auth.service import provision_user
 from app.config import BACKEND_DIR, get_settings
-from app.db import create_db_engine, get_expected_alembic_head, reset_database_state
+from app.db import (
+    create_db_engine,
+    create_session_factory,
+    get_expected_alembic_head,
+    reset_database_state,
+)
 from app.main import app
 
 
@@ -59,6 +65,8 @@ def test_readiness_returns_503_when_db_unconfigured_or_unreachable(
     get_settings.cache_clear()
     try:
         monkeypatch.delenv("TC_DATABASE_URL", raising=False)
+        monkeypatch.setenv("TC_EXPOSE_PUBLIC_READINESS_DETAILS", "true")
+        get_settings.cache_clear()
         r_unc = client.get("/ready")
         assert r_unc.status_code == 503
         body_unc = r_unc.json()
@@ -96,6 +104,7 @@ def test_readiness_verifies_alembic_revision_transitions_with_isolated_sqlite(
     get_settings.cache_clear()
     try:
         monkeypatch.setenv("TC_DATABASE_URL", db_url)
+        monkeypatch.setenv("TC_EXPOSE_PUBLIC_READINESS_DETAILS", "true")
         get_settings.cache_clear()
 
         # Create empty file DB -> uninitialized
@@ -149,6 +158,7 @@ def test_readiness_handles_multiple_alembic_heads_safely(
     get_settings.cache_clear()
     try:
         monkeypatch.setenv("TC_DATABASE_URL", db_url)
+        monkeypatch.setenv("TC_EXPOSE_PUBLIC_READINESS_DETAILS", "true")
         monkeypatch.setattr(
             "app.db.session.get_expected_alembic_heads",
             lambda: ("head_a", "head_b"),
@@ -203,6 +213,7 @@ def test_readiness_enforces_pgvector_extension_and_version_when_required(
 
         monkeypatch.setenv("TC_DATABASE_URL", db_url)
         monkeypatch.setenv("TC_REQUIRE_PGVECTOR", "true")
+        monkeypatch.setenv("TC_EXPOSE_PUBLIC_READINESS_DETAILS", "true")
         get_settings.cache_clear()
 
         with TestClient(app) as client:
@@ -309,6 +320,94 @@ def test_readiness_enforces_pgvector_extension_and_version_when_required(
             assert body_disabled["database_status"] == "skipped"
             assert body_disabled["migration_status"] == "skipped"
             assert body_disabled["pgvector_status"] == "skipped"
+    finally:
+        reset_database_state()
+        get_settings.cache_clear()
+
+
+def test_readiness_redacts_public_details_and_docs_disabled_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default settings disable /docs & /openapi.json, redact anonymous /ready, and expose details when signed in."""
+    sqlite_file = tmp_path / "redacted_ready.db"
+    db_url = f"sqlite+pysqlite:///{sqlite_file.as_posix()}"
+
+    reset_database_state()
+    get_settings.cache_clear()
+    try:
+        monkeypatch.delenv("TC_EXPOSE_PUBLIC_READINESS_DETAILS", raising=False)
+        monkeypatch.delenv("TC_DATABASE_URL", raising=False)
+        get_settings.cache_clear()
+
+        # 1. Anonymous 503 unconfigured readiness also hides all internal details
+        with TestClient(app) as client:
+            assert client.get("/docs").status_code == 404
+            assert client.get("/redoc").status_code == 404
+            assert client.get("/openapi.json").status_code == 404
+
+            r_anon_503 = client.get("/ready")
+            assert r_anon_503.status_code == 503
+            body_503 = r_anon_503.json()
+            assert body_503["status"] == "not_ready"
+            assert body_503["environment"] == "redacted"
+            assert body_503["database_status"] == "redacted"
+            assert body_503["migration_status"] == "redacted"
+            assert body_503["pgvector_status"] == "redacted"
+            assert body_503["pgvector_version"] is None
+            assert body_503["current_revision"] is None
+            assert body_503["expected_head_revision"] is None
+            assert body_503["detail"] == "Service is not ready."
+
+        # 2. Migrated DB: anonymous caller receives redacted 200; authenticated operator receives full diagnostics
+        monkeypatch.setenv("TC_DATABASE_URL", db_url)
+        monkeypatch.setenv("TC_AUTH_SESSION_COOKIE_SECURE", "false")
+        get_settings.cache_clear()
+        reset_database_state()
+
+        cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+        cfg.set_main_option("sqlalchemy.url", db_url)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            command.upgrade(cfg, "head")
+
+        engine = create_db_engine(db_url)
+        factory = create_session_factory(engine)
+        pwd = "Readiness-Operator-Secret-2026!"
+        with factory() as s, s.begin():
+            provision_user(s, username="ready_reviewer", password=pwd)
+        engine.dispose()
+
+        with TestClient(app) as client:
+            r_anon_200 = client.get("/ready")
+            assert r_anon_200.status_code == 200
+            assert r_anon_200.headers.get("cache-control") == "no-store, max-age=0"
+            assert r_anon_200.headers.get("pragma") == "no-cache"
+            body = r_anon_200.json()
+            assert body["status"] == "ready"
+            assert body["environment"] == "redacted"
+            assert body["database_status"] == "redacted"
+            assert body["migration_status"] == "redacted"
+            assert body["pgvector_status"] == "redacted"
+            assert body["pgvector_version"] is None
+            assert body["current_revision"] is None
+            assert body["expected_head_revision"] is None
+            assert body["detail"] == "Service is ready."
+
+            login_resp = client.post(
+                "/api/v1/auth/login",
+                json={"username": "ready_reviewer", "password": pwd},
+            )
+            assert login_resp.status_code == 200
+
+            r_auth_200 = client.get("/ready")
+            assert r_auth_200.status_code == 200
+            auth_body = r_auth_200.json()
+            assert auth_body["status"] == "ready"
+            assert auth_body["database_status"] == "ok"
+            assert auth_body["migration_status"] == "head"
+            assert auth_body["current_revision"] == auth_body["expected_head_revision"]
+            assert auth_body["current_revision"] is not None
+            assert auth_body["environment"] != "redacted"
     finally:
         reset_database_state()
         get_settings.cache_clear()

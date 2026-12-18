@@ -211,14 +211,16 @@ export type DatabaseReadinessStatus =
   | "ok"
   | "unconfigured"
   | "unavailable"
-  | "skipped";
+  | "skipped"
+  | "redacted";
 
 export type MigrationReadinessStatus =
   | "head"
   | "mismatch"
   | "uninitialized"
   | "unknown"
-  | "skipped";
+  | "skipped"
+  | "redacted";
 
 export type PgvectorReadinessStatus =
   | "ok"
@@ -226,7 +228,8 @@ export type PgvectorReadinessStatus =
   | "unsupported_version"
   | "unsupported_dialect"
   | "skipped"
-  | "unknown";
+  | "unknown"
+  | "redacted";
 
 export interface ReadinessResponse {
   status: "ready" | "not_ready";
@@ -793,4 +796,38 @@ export interface RecentEvaluationReference {
   disposition: PipelineDisposition;
   event_timestamp: string;
   recorded_locally_at: string;
+}
+
+export type UserRole = "research_reviewer" | "admin";
+
+export interface AuthenticatedUserInfo {
+  user_id: string;
+  username: string;
+  role: UserRole;
+}
+
+export interface LoginRequest {
+  username: string;
+  password: string;
+}
+
+export interface AuthSessionResponse {
+  authenticated: true;
+  user: AuthenticatedUserInfo;
+  csrf_token: string;
+  expires_at: string;
+  research_notice: string;
+}
+
+export interface AuthSessionStatusResponse {
+  authenticated: boolean;
+  user: AuthenticatedUserInfo | null;
+  csrf_token: string | null;
+  expires_at: string | null;
+  research_notice: string;
+}
+
+export interface LogoutResponse {
+  authenticated: false;
+  detail: string;
 }

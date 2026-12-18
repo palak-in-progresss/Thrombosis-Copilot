@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from app.audit.service import AppendOnlyAuditService
+from app.auth.dependencies import require_authenticated_session, require_csrf_protection
 from app.config import Settings, get_settings
 from app.db.session import commit_session_fail_closed, get_db_session
 from app.llm.contracts import LLMResponse
@@ -79,6 +80,10 @@ class OrchestratedEvaluationResponse(BaseModel):
     "",
     response_model=OrchestratedEvaluationResponse,
     summary="Evaluate synthetic case through Stage B safety-gated orchestrator and persist audit trail",
+    dependencies=[
+        Depends(require_authenticated_session),
+        Depends(require_csrf_protection),
+    ],
 )
 def evaluate_orchestrated_case(
     request: SyntheticCaseRequest,
@@ -134,6 +139,7 @@ def evaluate_orchestrated_case(
     "/{audit_event_id}",
     response_model=ReconstructedEvaluationResponse,
     summary="Reconstruct a persisted historical evaluation strictly from stored audit records",
+    dependencies=[Depends(require_authenticated_session)],
 )
 def get_reconstructed_evaluation(
     audit_event_id: uuid.UUID,
@@ -152,6 +158,7 @@ def get_reconstructed_evaluation(
     "/{synthetic_case_id}",
     response_model=PersistedCaseResponse,
     summary="Retrieve persisted synthetic case metadata and linked audit summary",
+    dependencies=[Depends(require_authenticated_session)],
 )
 def get_persisted_case(
     synthetic_case_id: SyntheticCaseIdPath,
@@ -170,6 +177,7 @@ def get_persisted_case(
     "/{synthetic_case_id}/audit",
     response_model=CaseAuditHistoryResponse,
     summary="Reconstruct and verify complete chronological audit history for a synthetic case",
+    dependencies=[Depends(require_authenticated_session)],
 )
 def get_persisted_case_audit_history(
     synthetic_case_id: SyntheticCaseIdPath,

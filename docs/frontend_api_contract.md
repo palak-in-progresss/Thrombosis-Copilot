@@ -78,10 +78,10 @@ Returns `HTTP 200` (`status: "ready"`) or `HTTP 503` (`status: "not_ready"`):
   "detail": "Database reachable and schema matches expected Alembic head(s)."
 }
 ```
-Enum values:
-- `database_status`: `"ok" | "unconfigured" | "unavailable" | "skipped"`
-- `migration_status`: `"head" | "mismatch" | "uninitialized" | "unknown" | "skipped"`
-- `pgvector_status`: `"ok" | "missing" | "unsupported_version" | "unsupported_dialect" | "skipped" | "unknown"`
+Enum values (authenticated / public-detail diagnostics, or `"redacted"` for anonymous public callers when `TC_EXPOSE_PUBLIC_READINESS_DETAILS=false`):
+- `database_status`: `"ok" | "unconfigured" | "unavailable" | "skipped" | "redacted"`
+- `migration_status`: `"head" | "mismatch" | "uninitialized" | "unknown" | "skipped" | "redacted"`
+- `pgvector_status`: `"ok" | "missing" | "unsupported_version" | "unsupported_dialect" | "skipped" | "unknown" | "redacted"`
 
 ---
 

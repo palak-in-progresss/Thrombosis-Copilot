@@ -60,8 +60,9 @@ export function ResearchScopePage() {
               markers trigger HTTP 422 rejection.
             </li>
             <li>
-              <strong>No global case directory or auth endpoints:</strong> Recent
-              evaluation links shown in the Workspace are browser-local only.
+              <strong>No global case directory or public registration:</strong> Server-validated
+              operator authentication is required; recent evaluation links in the Workspace are
+              browser-local ID references only.
             </li>
           </ul>
         </Panel>

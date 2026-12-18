@@ -40,6 +40,7 @@ from app.audit.reconstruction import (
 )
 from app.db.session import managed_transaction
 from app.models.audit import AuditEventRecord
+from app.models.auth import AuthAuditEventRecord
 from app.models.case import SyntheticCaseRecord
 from app.models.version import ComponentType, ComponentVersionRecord
 from app.schemas.case import CaseAuditMetadata, SyntheticCaseRequest
@@ -77,16 +78,16 @@ def _validate_metadata_dict(metadata: dict[str, Any]) -> dict[str, Any]:
 
 @event.listens_for(Session, "before_flush")
 def _reject_audit_event_orm_mutations(session: Session, _flush_context: Any, _instances: Any) -> None:
-    """Block ORM-level updates or deletes on persisted AuditEventRecord instances."""
+    """Block ORM-level updates or deletes on persisted audit records."""
     for obj in session.dirty:
-        if isinstance(obj, AuditEventRecord):
+        if isinstance(obj, (AuditEventRecord, AuthAuditEventRecord)):
             raise AuditAppendOnlyViolationError(
-                "AuditEventRecord is append-only at the application layer; updates are rejected."
+                f"{type(obj).__name__} is append-only at the application layer; updates are rejected."
             )
     for obj in session.deleted:
-        if isinstance(obj, AuditEventRecord):
+        if isinstance(obj, (AuditEventRecord, AuthAuditEventRecord)):
             raise AuditAppendOnlyViolationError(
-                "AuditEventRecord is append-only at the application layer; deletes are rejected."
+                f"{type(obj).__name__} is append-only at the application layer; deletes are rejected."
             )
 
 

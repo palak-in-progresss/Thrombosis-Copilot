@@ -23,10 +23,11 @@ This script provides a reproducible step-by-step demonstration of the Thrombosis
    #   TC_ENABLE_LICENSED_CORPUS_RETRIEVAL=true   # enables M6 SRC-ADD-008 CC BY 4.0 retrieval
    #   TC_REQUIRE_PGVECTOR=true
    ```
-2. Run database migrations from `backend/`:
+2. Run database migrations and provision a demo operator account from `backend/`:
    ```powershell
    cd backend
    .\.venv\Scripts\python.exe -m alembic upgrade head
+   .\.venv\Scripts\python.exe -m app.auth.cli provision-user --username demo_reviewer
    ```
 3. Start the FastAPI backend:
    ```powershell
@@ -41,14 +42,16 @@ This script provides a reproducible step-by-step demonstration of the Thrombosis
 
 ---
 
-## 1. Step 1 — Workspace Overview & System Readiness Check
+## 1. Step 1 — Workspace Overview, Operator Sign-In & System Readiness Check
 
-**UI Action:** Inspect the top research notice banner and workspace status panel.
-**API Verification:**
+**UI Action:** Open `http://127.0.0.1:5173`. Confirm unauthenticated requests present the **Sign In to Research Workspace** screen (`GET /api/v1/auth/session` -> `authenticated: false`). Sign in with the provisioned `demo_reviewer` credentials (`POST /api/v1/auth/login`), which sets an `HttpOnly` session cookie and holds a per-session `csrf_token` strictly in React memory. Inspect the top research notice banner and workspace status panel.
+**API Verification (remember `-c cookies.txt -b cookies.txt` and `X-CSRF-Token` header after login):**
 ```powershell
 curl.exe -s http://127.0.0.1:8000/
 curl.exe -s http://127.0.0.1:8000/health
 curl.exe -s http://127.0.0.1:8000/ready
+# Anonymous call to protected endpoint must fail closed with 401:
+curl.exe -i -s -X POST http://127.0.0.1:8000/api/v1/evaluations
 ```
 
 **Expected Observed Behaviour:**

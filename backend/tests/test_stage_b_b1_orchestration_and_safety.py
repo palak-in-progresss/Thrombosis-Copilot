@@ -57,13 +57,18 @@ from app.verification import (
     VerificationBatchResult,
     VerificationRequest,
 )
+from tests.auth_helpers import apply_test_auth_override
 
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
     """Yield a context-managed TestClient under default safe prototype settings."""
-    with TestClient(app) as test_client:
-        yield test_client
+    apply_test_auth_override(app)
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.clear()
 
 
 def _sqlite_session_override() -> tuple[Any, Iterator[None] | Any]:
@@ -324,6 +329,7 @@ def test_component_metadata_exceptions_contained_safely(
         settings=Settings(),
     )
     app.dependency_overrides[get_db_session] = override_db
+    apply_test_auth_override(app)
     app.dependency_overrides[get_evaluation_orchestrator] = lambda: bad_rules_orch
     try:
         resp = client.post("/api/v1/evaluations", json=_valid_case_payload())
@@ -349,6 +355,7 @@ def test_component_metadata_exceptions_contained_safely(
         settings=Settings(),
     )
     app.dependency_overrides[get_db_session] = override_db
+    apply_test_auth_override(app)
     app.dependency_overrides[get_evaluation_orchestrator] = lambda: bad_llm_orch
     try:
         resp = client.post("/api/v1/evaluations", json=_valid_case_payload())
@@ -561,6 +568,7 @@ def test_http_post_evaluations_all_dispositions_and_error_paths(
 
     engine, override_db = _sqlite_session_override()
     app.dependency_overrides[get_db_session] = override_db
+    apply_test_auth_override(app)
     try:
         # 1. completed_mock_only
         resp_ok = client.post(

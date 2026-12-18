@@ -7,12 +7,14 @@ import {
   FlaskConical,
   History,
   LayoutDashboard,
+  LogOut,
   Menu,
   X,
 } from "lucide-react";
 import type { SystemStatusSnapshot } from "../../hooks/useSystemStatus";
+import type { AuthenticatedUserInfo } from "../../types/api";
 import { SafetyBanner } from "./SafetyBanner";
-import { StatusBadge } from "../ui/Primitives";
+import { Button, StatusBadge } from "../ui/Primitives";
 
 interface NavItem {
   to: string;
@@ -57,9 +59,13 @@ function renderReadinessIndicator(status: SystemStatusSnapshot) {
 
 export function AppShell({
   systemStatus,
+  authenticatedUser,
+  onSignOut,
   children,
 }: {
   systemStatus: SystemStatusSnapshot;
+  authenticatedUser?: AuthenticatedUserInfo | null;
+  onSignOut?: () => void | Promise<void>;
   children: ReactNode;
 }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -168,6 +174,22 @@ export function AppShell({
             <div className="flex flex-wrap items-center gap-2">
               {renderReadinessIndicator(systemStatus)}
               <StatusBadge tone="terracotta">Research Prototype Only</StatusBadge>
+              {authenticatedUser ? (
+                <StatusBadge tone="slate">
+                  {authenticatedUser.username} ({authenticatedUser.role})
+                </StatusBadge>
+              ) : null}
+              {onSignOut ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() => void onSignOut()}
+                  className="px-2.5 py-1 text-xs"
+                >
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  Sign Out
+                </Button>
+              ) : null}
             </div>
           </div>
 

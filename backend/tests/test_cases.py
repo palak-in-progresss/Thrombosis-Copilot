@@ -10,6 +10,7 @@ import pytest
 
 from app.audit.metadata import build_case_audit_metadata, canonical_sha256
 from app.main import app
+from tests.auth_helpers import apply_test_auth_override
 from app.rag.placeholder import run_mock_retrieval
 from app.rules.placeholder import run_mock_rules
 from app.rules.scope import assess_structural_scope, summarize_missing_and_states
@@ -19,8 +20,12 @@ from app.schemas.case import SyntheticCaseRequest
 @pytest.fixture
 def client() -> Iterator[TestClient]:
     """Yield a context-managed TestClient."""
-    with TestClient(app) as test_client:
-        yield test_client
+    apply_test_auth_override(app)
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.clear()
 
 
 def _base_valid_payload() -> dict[str, Any]:

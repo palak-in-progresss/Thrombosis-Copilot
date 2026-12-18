@@ -16,9 +16,9 @@ React + TypeScript + Vite + Tailwind CSS research workspace integrating with the
    cd frontend
    npm install
    ```
-2. Configure environment variables (optional for local proxy mode):
+2. Configure environment variables (optional for local Vite proxy and Vercel same-origin rewrites):
    Copy `.env.example` to `.env` if you want to customize settings:
-   - **`VITE_API_BASE_URL`**: Leave empty (`""`) during local Vite development so `/api`, `/health`, and `/ready` route through Vite's same-origin development proxy. In production or cross-origin hosting, set `VITE_API_BASE_URL` to the deployed backend origin (for example `https://api.example.org`, without a trailing slash).
+   - **`VITE_API_BASE_URL`**: Leave empty (`""`) during both local Vite development and hosted Vercel deployments using root [`vercel.json`](../vercel.json) external rewrites so `/api`, `/health`, and `/ready` remain same-origin and preserve first-party `HttpOnly` cookies. Only set `VITE_API_BASE_URL` to an explicit backend origin if hosting without a same-origin rewrite proxy.
    - **`VITE_DEV_PROXY_TARGET`**: Defaults to `http://127.0.0.1:8000` inside `vite.config.ts`.
 3. Start the FastAPI backend from `backend/`:
    ```powershell
@@ -44,7 +44,7 @@ React + TypeScript + Vite + Tailwind CSS research workspace integrating with the
 
 ## Current Backend Limitations Reflected in the UI
 
-- No global case listing/search endpoint exists on the backend; historical audit lookup works by `audit_event_id`, `synthetic_case_id`, or browser-local recent links.
-- No authentication, user accounts, or clinician approval mutation routes exist (`human_review_status` always remains `pending_clinician_review`).
+- **No global case directory or public registration:** Operator sign-in via `HttpOnly` server-validated session cookies (`POST /api/v1/auth/login` + memory-only `X-CSRF-Token` header) is required; zero passwords or session tokens are stored in `localStorage` or `VITE_*` variables.
+- **Role boundary:** Authorised sessions access the synthetic-data research UI only; `human_review_status` always remains `pending_clinician_review`.
 - Clinical rules execution and external LLM inference remain disabled (`TC_ENABLE_CLINICAL_RULES_EXECUTION=false`, `TC_ENABLE_EXTERNAL_LLM_CALLS=false`).
 - Historical reconstruction snapshots follow the backend non-PHI allowlist (`raw_text_omitted: true`, raw evidence excerpts omitted).

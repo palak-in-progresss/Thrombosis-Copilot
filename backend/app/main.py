@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.cases import router as cases_router
@@ -18,6 +19,9 @@ from app.audit.errors import (
     SyntheticCaseConflictError,
     VersionChecksumConflictError,
 )
+from app.auth.rate_limit import AuthAuditThrottle, LoginRateLimiter
+from app.auth.routes import clear_session_cookie
+from app.auth.routes import router as auth_router
 from app.config import get_settings
 from app.db.session import DatabaseUnavailableError, reset_database_state
 from app.logging_config import configure_logging
@@ -50,8 +54,48 @@ def create_app() -> FastAPI:
         title=settings.app_name,
         version=settings.app_version,
         description=settings.research_notice,
+        docs_url="/docs" if settings.enable_api_docs else None,
+        redoc_url="/redoc" if settings.enable_api_docs else None,
+        openapi_url="/openapi.json" if settings.enable_api_docs else None,
         lifespan=_lifespan,
     )
+    application.state.login_rate_limiter = LoginRateLimiter(
+        max_buckets=settings.auth_rate_limit_max_buckets
+    )
+    application.state.auth_audit_throttle = AuthAuditThrottle()
+
+    if settings.cors_allowed_origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_allowed_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Content-Type", "X-CSRF-Token"],
+        )
+
+    @application.middleware("http")
+    async def _security_headers_and_cookie_hygiene(request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path.startswith("/api/") or path in {"/ready", "/health"}:
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+            if path.startswith("/api/") or path == "/ready":
+                existing_vary = response.headers.get("Vary", "")
+                vary_parts = [p.strip() for p in existing_vary.split(",") if p.strip()]
+                if "Cookie" not in vary_parts:
+                    vary_parts.append("Cookie")
+                response.headers["Vary"] = ", ".join(vary_parts)
+
+        active_settings = get_settings()
+        if (
+            response.status_code == 401
+            and path != "/api/v1/auth/login"
+            and active_settings.auth_session_cookie_name in request.cookies
+            and "set-cookie" not in {k.lower() for k in response.headers.keys()}
+        ):
+            clear_session_cookie(response, active_settings)
+        return response
 
     @application.exception_handler(DatabaseUnavailableError)
     async def _handle_database_unavailable(
@@ -138,6 +182,7 @@ def create_app() -> FastAPI:
         )
 
     application.include_router(system_router)
+    application.include_router(auth_router)
     application.include_router(cases_router)
     application.include_router(cases_audit_router)
     application.include_router(evaluations_router)

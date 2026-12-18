@@ -34,6 +34,7 @@ from app.db import (
 )
 from app.llm import LLMRequest, LLMResponse, LLMStatus, MockLLMProvider, StructuredOutputStatus
 from app.main import app
+from tests.auth_helpers import apply_test_auth_override
 from app.models import AuditEventRecord, ComponentVersionRecord, SyntheticCaseRecord
 from app.orchestration import CaseEvaluationOrchestrator, PipelineDisposition
 from app.orchestration.factory import get_evaluation_orchestrator
@@ -104,6 +105,7 @@ def test_component_execution_exceptions_fail_safely_without_leaking_secrets(
     engine = _sqlite_engine()
     _, dep = _override_db(engine)
     app.dependency_overrides[get_db_session] = dep
+    apply_test_auth_override(app)
 
     cases = [
         ("rules", PipelineDisposition.FAILED),
@@ -288,6 +290,7 @@ def test_hostile_instruction_injection_contained_and_legacy_route_preserved(
     engine = _sqlite_engine()
     _, dep = _override_db(engine)
     app.dependency_overrides[get_db_session] = dep
+    apply_test_auth_override(app)
 
     try:
         with TestClient(app) as client:
@@ -434,6 +437,7 @@ def test_atomic_rollback_across_each_persistence_stage_including_commit(
         "get_session_factory",
         lambda *, settings=None: disk_factory,
     )
+    apply_test_auth_override(app)
     try:
         with TestClient(app) as client:
             resp = client.post("/api/v1/evaluations", json=_valid_payload(case_id="SYNTH-M3-DISK-RB"))
@@ -441,6 +445,7 @@ def test_atomic_rollback_across_each_persistence_stage_including_commit(
             assert "disk_secret_io_err" not in resp.json()["detail"]
             assert "Traceback" not in resp.json()["detail"]
     finally:
+        app.dependency_overrides.clear()
         reset_database_state()
         disk_engine.dispose()
 
@@ -459,6 +464,7 @@ def test_corrupted_structured_metadata_json_fails_closed_on_reconstruction() -> 
     engine = _sqlite_engine()
     _, dep = _override_db(engine)
     app.dependency_overrides[get_db_session] = dep
+    apply_test_auth_override(app)
     try:
         with TestClient(app) as client:
             r = client.post("/api/v1/evaluations", json=_valid_payload(case_id="SYNTH-M3-CORRUPT-META"))

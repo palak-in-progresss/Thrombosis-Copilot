@@ -1,7 +1,10 @@
 import type {
+  AuthSessionResponse,
+  AuthSessionStatusResponse,
   CaseAuditHistoryResponse,
   FastApiValidationIssue,
   HealthResponse,
+  LogoutResponse,
   OrchestratedEvaluationResponse,
   PersistedCaseResponse,
   ReadinessResponse,
@@ -13,9 +16,12 @@ import type {
 export type ApiErrorCode =
   | "NETWORK_UNREACHABLE"
   | "REQUEST_ABORTED"
+  | "UNAUTHORIZED"
+  | "FORBIDDEN"
   | "NOT_FOUND"
   | "CONFLICT"
   | "VALIDATION_ERROR"
+  | "RATE_LIMITED"
   | "INTEGRITY_ERROR"
   | "SERVICE_UNAVAILABLE"
   | "HTTP_ERROR"
@@ -97,12 +103,34 @@ function mapHttpError(status: number, body: unknown): ApiClientError {
   const detailStr = typeof detail === "string" ? sanitizeMessage(detail) : null;
   const validationDetails = extractValidationDetails(detail);
 
+  if (status === 401) {
+    return new ApiClientError({
+      code: "UNAUTHORIZED",
+      status,
+      userMessage: detailStr ?? "Authentication required.",
+    });
+  }
+  if (status === 403) {
+    return new ApiClientError({
+      code: "FORBIDDEN",
+      status,
+      userMessage: detailStr ?? "Request rejected by security policy.",
+    });
+  }
   if (status === 404) {
     return new ApiClientError({
       code: "NOT_FOUND",
       status,
       userMessage:
         detailStr ?? "Requested audit event or synthetic case record was not found.",
+    });
+  }
+  if (status === 429) {
+    return new ApiClientError({
+      code: "RATE_LIMITED",
+      status,
+      userMessage:
+        detailStr ?? "Too many authentication attempts. Please try again later.",
     });
   }
   if (status === 409) {
@@ -166,9 +194,19 @@ export interface ReadinessProbeResult {
 }
 
 export interface ApiClient {
+  setCsrfToken(token: string | null): void;
+  getCsrfToken(): string | null;
+  setUnauthorizedHandler(handler: (() => void) | null): void;
   getRoot(signal?: AbortSignal): Promise<RootResponse>;
   getHealth(signal?: AbortSignal): Promise<HealthResponse>;
   getReadiness(signal?: AbortSignal): Promise<ReadinessProbeResult>;
+  getSessionStatus(signal?: AbortSignal): Promise<AuthSessionStatusResponse>;
+  login(
+    username: string,
+    password: string,
+    signal?: AbortSignal,
+  ): Promise<AuthSessionResponse>;
+  logout(signal?: AbortSignal): Promise<LogoutResponse>;
   evaluateCase(
     payload: SyntheticCaseRequest,
     signal?: AbortSignal,
@@ -193,19 +231,26 @@ export function createApiClient(options?: {
 }): ApiClient {
   const baseUrl = resolveApiBaseUrl(options?.baseUrl);
   const fetchFn = options?.fetchImpl ?? fetch;
+  let currentCsrfToken: string | null = null;
+  let unauthorizedHandler: (() => void) | null = null;
 
   async function requestJson<T>(
     path: string,
-    init?: RequestInit & { allowStatuses?: number[] },
+    init?: RequestInit & { allowStatuses?: number[]; skipUnauthorizedCallback?: boolean },
   ): Promise<{ status: number; data: T }> {
     const url = buildUrl(baseUrl, path);
+    const method = (init?.method ?? "GET").toUpperCase();
     let response: Response;
     try {
       response = await fetchFn(url, {
         ...init,
+        credentials: "include",
         headers: {
           Accept: "application/json",
           ...(init?.body ? { "Content-Type": "application/json" } : {}),
+          ...(method !== "GET" && method !== "HEAD" && currentCsrfToken
+            ? { "X-CSRF-Token": currentCsrfToken }
+            : {}),
           ...init?.headers,
         },
       });
@@ -221,13 +266,17 @@ export function createApiClient(options?: {
         code: "NETWORK_UNREACHABLE",
         status: null,
         userMessage:
-          "Unable to reach the FastAPI backend. Confirm the API server and Vite proxy are running.",
+          "Unable to reach the FastAPI backend. Confirm the API server and proxy are running.",
       });
     }
 
     const body = await parseJsonSafely(response);
     const allowed = init?.allowStatuses ?? [];
     if (!response.ok && !allowed.includes(response.status)) {
+      if (response.status === 401 && !init?.skipUnauthorizedCallback) {
+        currentCsrfToken = null;
+        unauthorizedHandler?.();
+      }
       throw mapHttpError(response.status, body);
     }
 
@@ -243,6 +292,18 @@ export function createApiClient(options?: {
   }
 
   return {
+    setCsrfToken(token: string | null): void {
+      currentCsrfToken = token;
+    },
+
+    getCsrfToken(): string | null {
+      return currentCsrfToken;
+    },
+
+    setUnauthorizedHandler(handler: (() => void) | null): void {
+      unauthorizedHandler = handler;
+    },
+
     async getRoot(signal?: AbortSignal): Promise<RootResponse> {
       const { data } = await requestJson<RootResponse>("/", { method: "GET", signal });
       return data;
@@ -263,6 +324,43 @@ export function createApiClient(options?: {
         allowStatuses: [503],
       });
       return { httpStatus: status, data };
+    },
+
+    async getSessionStatus(signal?: AbortSignal): Promise<AuthSessionStatusResponse> {
+      const { data } = await requestJson<AuthSessionStatusResponse>("/api/v1/auth/session", {
+        method: "GET",
+        signal,
+      });
+      currentCsrfToken = data.authenticated ? data.csrf_token : null;
+      return data;
+    },
+
+    async login(
+      username: string,
+      password: string,
+      signal?: AbortSignal,
+    ): Promise<AuthSessionResponse> {
+      const { data } = await requestJson<AuthSessionResponse>("/api/v1/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+        signal,
+        skipUnauthorizedCallback: true,
+      });
+      currentCsrfToken = data.csrf_token;
+      return data;
+    },
+
+    async logout(signal?: AbortSignal): Promise<LogoutResponse> {
+      try {
+        const { data } = await requestJson<LogoutResponse>("/api/v1/auth/logout", {
+          method: "POST",
+          signal,
+          skipUnauthorizedCallback: true,
+        });
+        return data;
+      } finally {
+        currentCsrfToken = null;
+      }
     },
 
     async evaluateCase(

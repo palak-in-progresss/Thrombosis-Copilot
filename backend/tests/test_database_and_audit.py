@@ -58,6 +58,7 @@ from app.rag.placeholder import run_mock_retrieval
 from app.rules.placeholder import run_mock_rules
 from app.rules.scope import assess_structural_scope, summarize_missing_and_states
 from app.schemas.case import SyntheticCaseRequest
+from tests.auth_helpers import apply_test_auth_override
 
 
 def _sample_case_payload(case_id: str = "SYNTH-DB-0001") -> dict[str, object]:
@@ -149,13 +150,20 @@ def test_settings_database_fields_and_lazy_non_connecting_engine(
         assert pg_engine.dialect.name == "postgresql"
         pg_engine.dispose()
 
-        # Existing /, /health, and /api/v1/cases/evaluate remain completely DB-independent.
+        # Existing / and /health remain public and DB-independent; protected case evaluation
+        # fails closed (401) when unauthenticated and succeeds DB-independently once authorized.
         with TestClient(app) as client:
             assert client.get("/").status_code == 200
             assert client.get("/health").status_code == 200
-            eval_resp = client.post("/api/v1/cases/evaluate", json=_sample_case_payload())
+            anon_resp = client.post("/api/v1/cases/evaluate", json=_sample_case_payload())
+            assert anon_resp.status_code == 401
+
+        apply_test_auth_override(app)
+        with TestClient(app) as auth_client:
+            eval_resp = auth_client.post("/api/v1/cases/evaluate", json=_sample_case_payload())
             assert eval_resp.status_code == 200
     finally:
+        app.dependency_overrides.clear()
         reset_database_state()
         get_settings.cache_clear()
 
@@ -500,6 +508,9 @@ def test_alembic_offline_sql_and_sqlite_migration_lifecycle(
     assert "CREATE TABLE synthetic_cases" in rendered_sql
     assert "CREATE TABLE audit_events" in rendered_sql
     assert "CREATE TABLE component_versions" in rendered_sql
+    assert "CREATE TABLE users" in rendered_sql
+    assert "CREATE TABLE user_sessions" in rendered_sql
+    assert "CREATE TABLE auth_audit_events" in rendered_sql
     assert "UUID" in rendered_sql
     assert "JSONB" in rendered_sql
     assert "pg_available_extensions" in rendered_sql

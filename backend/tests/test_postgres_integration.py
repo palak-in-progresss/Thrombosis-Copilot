@@ -35,6 +35,7 @@ from app.audit import (
     SyntheticCaseCreateInput,
     validate_allowlisted_metadata,
 )
+from app.auth.service import hash_session_token, provision_user
 from app.config import BACKEND_DIR, Settings, get_settings
 from app.db import (
     create_db_engine,
@@ -47,9 +48,12 @@ from app.db import (
 from app.main import app
 from app.models import (
     AuditEventRecord,
+    AuthAuditEventRecord,
     ComponentType,
     ComponentVersionRecord,
     SyntheticCaseRecord,
+    UserRecord,
+    UserSessionRecord,
 )
 from app.orchestration import build_evaluation_orchestrator
 from app.rules import MockRulesEngine
@@ -137,6 +141,12 @@ def _cleanup_synthetic_rows(engine: Engine, pg_url: str) -> None:
     with engine.begin() as conn:
         insp = inspect(conn)
         tables = set(insp.get_table_names(schema="public"))
+        if "auth_audit_events" in tables:
+            conn.execute(text("DELETE FROM auth_audit_events"))
+        if "user_sessions" in tables:
+            conn.execute(text("DELETE FROM user_sessions"))
+        if "users" in tables:
+            conn.execute(text("DELETE FROM users"))
         if "audit_events" in tables:
             conn.execute(text("DELETE FROM audit_events"))
         if "synthetic_cases" in tables:
@@ -223,6 +233,9 @@ def test_postgres_version_pgvector_and_alembic_migration_from_zero(pg_url: str) 
                 "synthetic_cases",
                 "audit_events",
                 "component_versions",
+                "users",
+                "user_sessions",
+                "auth_audit_events",
             }.issubset(table_names)
     finally:
         engine.dispose()
@@ -514,6 +527,7 @@ def test_postgres_health_and_readiness_endpoints(
         # 1. Valid migrated PostgreSQL with TC_REQUIRE_PGVECTOR=true -> /health 200 and /ready 200
         monkeypatch.setenv("TC_DATABASE_URL", pg_url)
         monkeypatch.setenv("TC_REQUIRE_PGVECTOR", "true")
+        monkeypatch.setenv("TC_EXPOSE_PUBLIC_READINESS_DETAILS", "true")
         get_settings.cache_clear()
         with TestClient(app) as client:
             assert client.get("/health").status_code == 200
@@ -637,27 +651,46 @@ def _b2_pg_payload(*, case_id: str, age: int = 64, active_bleeding: str = "known
     }
 
 
+def _login_pg_client(
+    client: TestClient,
+    engine: Engine,
+    *,
+    username: str,
+    password: str = "Pg-Integration-Auth-Secret-2026!",
+) -> dict[str, str]:
+    factory = create_session_factory(engine)
+    with factory() as session, session.begin():
+        provision_user(session, username=username, password=password)
+    app.state.login_rate_limiter.reset()
+    resp = client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": password},
+    )
+    assert resp.status_code == 200
+    return {"X-CSRF-Token": resp.json()["csrf_token"]}
+
+
 def test_postgres_b2_persist_reconstruct_duplicates_and_conflicts(
     pg_engine: Engine, pg_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify PostgreSQL persistence, repeated identical events, HTTP 409 conflicts, and reconstruction."""
-    del pg_engine
     reset_database_state()
     get_settings.cache_clear()
     monkeypatch.setenv("TC_DATABASE_URL", pg_url)
     get_settings.cache_clear()
 
     try:
-        with TestClient(app) as client:
+        with TestClient(app, base_url="https://testserver") as client:
+            csrf_headers = _login_pg_client(client, pg_engine, username="pg_b2_reviewer")
             payload = _b2_pg_payload(case_id="SYNTH-PG-B2-001", age=66)
-            r1 = client.post("/api/v1/evaluations", json=payload)
+            r1 = client.post("/api/v1/evaluations", json=payload, headers=csrf_headers)
             assert r1.status_code == 200
             b1 = r1.json()
             assert b1["persistence_status"] == "persisted"
             assert b1["disposition"] == "completed_mock_only"
 
             # Repeated identical input appends second immutable audit event preserving single case
-            r2 = client.post("/api/v1/evaluations", json=payload)
+            r2 = client.post("/api/v1/evaluations", json=payload, headers=csrf_headers)
             assert r2.status_code == 200
             b2 = r2.json()
             assert b2["case_record_id"] == b1["case_record_id"]
@@ -668,6 +701,7 @@ def test_postgres_b2_persist_reconstruct_duplicates_and_conflicts(
             r_conf = client.post(
                 "/api/v1/evaluations",
                 json=_b2_pg_payload(case_id="SYNTH-PG-B2-001", age=75),
+                headers=csrf_headers,
             )
             assert r_conf.status_code == 409
 
@@ -789,10 +823,12 @@ def test_postgres_b2_tamper_detection_allowlist_and_version_drift_reconstruction
     get_settings.cache_clear()
 
     try:
-        with TestClient(app) as client:
+        with TestClient(app, base_url="https://testserver") as client:
+            csrf_headers = _login_pg_client(client, pg_engine, username="pg_tamper_reviewer")
             r1 = client.post(
                 "/api/v1/evaluations",
                 json=_b2_pg_payload(case_id="SYNTH-PG-HIST-01", active_bleeding="unknown"),
+                headers=csrf_headers,
             )
             assert r1.status_code == 200
             event_id = r1.json()["audit_event_id"]
@@ -840,6 +876,7 @@ def test_postgres_b2_tamper_detection_allowlist_and_version_drift_reconstruction
             r_clean_2 = client.post(
                 "/api/v1/evaluations",
                 json=_b2_pg_payload(case_id="SYNTH-PG-HIST-02"),
+                headers=csrf_headers,
             )
             assert r_clean_2.status_code == 200
             ev_2 = r_clean_2.json()["audit_event_id"]
@@ -865,10 +902,18 @@ def test_postgres_b2_db_unavailability_and_concurrency_behaviour(
     monkeypatch.setenv("TC_DATABASE_CONNECT_TIMEOUT_SECONDS", "1")
     get_settings.cache_clear()
     try:
-        with TestClient(app) as client:
+        with TestClient(app, base_url="https://testserver") as client:
+            assert (
+                client.post(
+                    "/api/v1/evaluations",
+                    json=_b2_pg_payload(case_id="SYNTH-PG-ANON"),
+                ).status_code
+                == 401
+            )
             r_down = client.post(
                 "/api/v1/evaluations",
                 json=_b2_pg_payload(case_id="SYNTH-PG-503"),
+                cookies={"tc_session": "dummy-session-token-for-db-outage-check"},
             )
             assert r_down.status_code == 503
             assert "pg_secret_pw" not in r_down.json()["detail"]
@@ -920,3 +965,77 @@ def test_postgres_b2_db_unavailability_and_concurrency_behaviour(
         history_diff = service.reconstruct_case_audit_history(session, "SYNTH-PG-CONC-DIFF")
         assert history_diff.total_events == 1
         assert pg_url  # confirm fixture bound cleanly
+
+
+@pytest.mark.postgres
+def test_postgres_auth_session_lifecycle_csrf_and_audit(
+    pg_engine: Engine, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PostgreSQL 16 Argon2id users, hashed opaque sessions, CSRF, logout, and auth audit."""
+    reset_database_state()
+    get_settings.cache_clear()
+    monkeypatch.setenv("TC_DATABASE_URL", pg_url)
+    get_settings.cache_clear()
+    secret_pw = "Postgres-Auth-Secret-2026!"
+
+    try:
+        with TestClient(app, base_url="https://testserver") as client:
+            assert (
+                client.post("/api/v1/evaluations", json=_b2_pg_payload(case_id="SYNTH-PG-AUTH-0")).status_code
+                == 401
+            )
+            assert client.get("/api/v1/cases/SYNTH-PG-AUTH-0").status_code == 401
+
+            csrf_headers = _login_pg_client(
+                client, pg_engine, username="pg_auth_user", password=secret_pw
+            )
+            raw_cookie = client.cookies.get("tc_session") or ""
+            assert raw_cookie
+
+            # DB stores hashed session & Argon2id password only
+            with create_session_factory(pg_engine)() as session:
+                u = session.execute(
+                    select(UserRecord).where(UserRecord.username == "pg_auth_user")
+                ).scalar_one()
+                assert u.password_hash.startswith("$argon2id$")
+                sess = session.execute(select(UserSessionRecord)).scalar_one()
+                assert sess.session_token_hash == hash_session_token(raw_cookie)
+
+            # Missing CSRF -> 403; valid CSRF -> 200
+            assert (
+                client.post(
+                    "/api/v1/evaluations",
+                    json=_b2_pg_payload(case_id="SYNTH-PG-AUTH-1"),
+                ).status_code
+                == 403
+            )
+            r_eval = client.post(
+                "/api/v1/evaluations",
+                json=_b2_pg_payload(case_id="SYNTH-PG-AUTH-1"),
+                headers=csrf_headers,
+            )
+            assert r_eval.status_code == 200
+            assert r_eval.json()["clinical_safety_verified"] is False
+            assert r_eval.json()["treatment_recommendation_emitted"] is False
+
+            # Logout revokes session & blocks cookie replay
+            assert client.post("/api/v1/auth/logout", headers=csrf_headers).status_code == 200
+            assert (
+                client.get(
+                    f"/api/v1/evaluations/{r_eval.json()['audit_event_id']}",
+                    cookies={"tc_session": raw_cookie},
+                ).status_code
+                == 401
+            )
+
+            with create_session_factory(pg_engine)() as session:
+                events = session.execute(select(AuthAuditEventRecord)).scalars().all()
+                assert {"user_provisioned", "login_succeeded", "logout_succeeded"} <= {
+                    e.event_type for e in events
+                }
+                for ev in events:
+                    assert secret_pw not in ev.detail
+                    assert raw_cookie not in ev.detail
+    finally:
+        reset_database_state()
+        get_settings.cache_clear()

@@ -13,6 +13,7 @@ from sqlalchemy.pool import StaticPool
 from app.config import REPO_ROOT, get_settings
 from app.db import Base, create_db_engine, create_session_factory, get_db_session
 from app.main import app
+from tests.auth_helpers import apply_test_auth_override
 
 
 def _extract_contract_json_blocks() -> list[dict]:
@@ -65,6 +66,7 @@ def test_frontend_api_contract_example_requests_match_live_api(
 
     engine = _sqlite_engine()
     app.dependency_overrides[get_db_session] = _override_db(engine)
+    apply_test_auth_override(app)
 
     expected_dispositions = {
         "SYNTH-DEMO-COMPLETE-01": "completed_mock_only",
