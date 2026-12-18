@@ -19,15 +19,15 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://REPLACE_WITH_YOUR_RENDER_SERVICE.onrender.com/api/:path*"
+      "destination": "https://thrombosis-copilot-api.onrender.com/api/:path*"
     },
     {
       "source": "/health",
-      "destination": "https://REPLACE_WITH_YOUR_RENDER_SERVICE.onrender.com/health"
+      "destination": "https://thrombosis-copilot-api.onrender.com/health"
     },
     {
       "source": "/ready",
-      "destination": "https://REPLACE_WITH_YOUR_RENDER_SERVICE.onrender.com/ready"
+      "destination": "https://thrombosis-copilot-api.onrender.com/ready"
     },
     {
       "source": "/(.*)",
