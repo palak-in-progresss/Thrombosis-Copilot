@@ -696,7 +696,6 @@ def test_postgres_b2_version_checksum_conflict_and_atomic_rollback(
     """Verify component checksum conflict returns 409 and mid-write failure rolls back atomically on PG."""
     factory = create_session_factory(pg_engine)
     service = AppendOnlyAuditService()
-    settings = Settings()
 
     # 1. Seed conflicting ruleset checksum on PG
     meta = MockRulesEngine(mode="not_configured").ruleset_metadata()
@@ -728,21 +727,28 @@ def test_postgres_b2_version_checksum_conflict_and_atomic_rollback(
             assert session.scalar(select(func.count()).select_from(AuditEventRecord)) == 0
 
         # 2. Mid-transaction persistence error rolls back synthetic_cases & component_versions
-        orch = build_evaluation_orchestrator(settings=settings)
+        # Isolate from Part 1's conflicting ruleset seed so ensure_component_versions succeeds
+        # and execution reaches the injected OperationalError in append_event.
+        rollback_settings = Settings(rules_version="0.0.0-pg-rollback-check")
+        orch = build_evaluation_orchestrator(settings=rollback_settings)
         pkg = orch.evaluate(_b2_pg_payload(case_id="SYNTH-PG-ROLLBACK-01"))
+        append_calls = {"count": 0}
         with factory() as session:
-            with pytest.raises(OperationalError), session.begin():
+            with (
+                pytest.raises(OperationalError, match="simulated pg write error"),
+                session.begin(),
+            ):
                 orig_append = service.append_event
-                monkeypatch.setattr(
-                    service,
-                    "append_event",
-                    lambda *_a, **_kw: (_ for _ in ()).throw(
-                        OperationalError("INSERT", {}, RuntimeError("simulated pg write error"))
-                    ),
-                )
+
+                def _fail_append(*_a: Any, **_kw: Any) -> Any:
+                    append_calls["count"] += 1
+                    raise OperationalError("INSERT", {}, RuntimeError("simulated pg write error"))
+
+                monkeypatch.setattr(service, "append_event", _fail_append)
                 service.persist_orchestrated_evaluation(session, pkg.audit_bundle)
             monkeypatch.setattr(service, "append_event", orig_append)
 
+        assert append_calls["count"] == 1
         with factory() as session:
             assert (
                 session.scalar(
@@ -752,6 +758,16 @@ def test_postgres_b2_version_checksum_conflict_and_atomic_rollback(
                 )
                 == 0
             )
+            assert session.scalar(select(func.count()).select_from(AuditEventRecord)) == 0
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(ComponentVersionRecord)
+                    .where(ComponentVersionRecord.version_identifier == "0.0.0-pg-rollback-check")
+                )
+                == 0
+            )
+            assert session.scalar(select(func.count()).select_from(ComponentVersionRecord)) == 1
     finally:
         reset_database_state()
         get_settings.cache_clear()
