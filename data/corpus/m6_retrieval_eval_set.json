@@ -1,0 +1,71 @@
+{
+  "eval_set_id": "m6-retrieval-mini-eval-v0.1.0",
+  "purpose": "Synthetic non-clinical retrieval evaluation measuring topical matching, provenance/licence completeness, and empty-result handling.",
+  "clinical_gold_standard": false,
+  "queries": [
+    {
+      "query_id": "M6-Q-01",
+      "query_text": "India Delphi consensus CAT cancer-associated thrombosis agreement discrepancy",
+      "expected_source_ids": ["SRC-ADD-008"],
+      "expect_empty": false,
+      "top_k": 3
+    },
+    {
+      "query_id": "M6-Q-02",
+      "query_text": "DOAC versus LMWH recurrent VTE meta-analysis major bleeding CRNMB",
+      "expected_source_ids": ["SRC-WP1-028"],
+      "expect_empty": false,
+      "top_k": 3
+    },
+    {
+      "query_id": "M6-Q-03",
+      "query_text": "imatinib crizotinib enzalutamide abiraterone EHRA Janusmed DDI discrepancy",
+      "expected_source_ids": ["SRC-WP6-010"],
+      "expect_empty": false,
+      "top_k": 3
+    },
+    {
+      "query_id": "M6-Q-04",
+      "query_text": "doxorubicin vinblastine P-gp induction Factor Xa inhibitor",
+      "expected_source_ids": ["SRC-WP6-010"],
+      "expect_empty": false,
+      "top_k": 3
+    },
+    {
+      "query_id": "M6-Q-05",
+      "query_text": "St. John's wort herbal dietary supplement food DOAC plasma concentration",
+      "expected_source_ids": ["SRC-WP1-052"],
+      "expect_empty": false,
+      "top_k": 3
+    },
+    {
+      "query_id": "M6-Q-06",
+      "query_text": "platinum antimetabolites monoclonal antibodies pharmacokinetic interaction Factor Xa",
+      "expected_source_ids": ["SRC-WP6-010"],
+      "expect_empty": false,
+      "top_k": 3
+    },
+    {
+      "query_id": "M6-Q-EMPTY-01",
+      "query_text": "the and for with",
+      "expected_source_ids": [],
+      "expect_empty": true,
+      "top_k": 5
+    },
+    {
+      "query_id": "M6-Q-EMPTY-02",
+      "query_text": "orthopedic hip arthroplasty tibial osteotomy unmapped unrelated topic",
+      "expected_source_ids": [],
+      "expect_empty": true,
+      "top_k": 5
+    },
+    {
+      "query_id": "M6-Q-EMPTY-03",
+      "query_text": "ASH Topic 6 chapter",
+      "metadata_filters": {"source_id": "SRC-CH-001"},
+      "expected_source_ids": [],
+      "expect_empty": true,
+      "top_k": 5
+    }
+  ]
+}

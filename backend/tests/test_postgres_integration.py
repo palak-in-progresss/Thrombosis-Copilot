@@ -10,8 +10,10 @@ Execution rules:
 
 from argparse import Namespace
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
+from typing import Any
 import uuid
 
 from alembic import command
@@ -19,9 +21,9 @@ from alembic.config import Config as AlembicConfig
 from alembic.runtime.migration import MigrationContext
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import Engine, inspect, select, text
+from sqlalchemy import Engine, func, inspect, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.audit import (
     AppendOnlyAuditService,
@@ -29,9 +31,11 @@ from app.audit import (
     AuditEventCreateInput,
     AuditValidationError,
     ComponentVersionCreateInput,
+    MetadataAllowlistError,
     SyntheticCaseCreateInput,
+    validate_allowlisted_metadata,
 )
-from app.config import BACKEND_DIR, get_settings
+from app.config import BACKEND_DIR, Settings, get_settings
 from app.db import (
     create_db_engine,
     create_session_factory,
@@ -47,6 +51,8 @@ from app.models import (
     ComponentVersionRecord,
     SyntheticCaseRecord,
 )
+from app.orchestration import build_evaluation_orchestrator
+from app.rules import MockRulesEngine
 
 pytestmark = pytest.mark.postgres
 
@@ -598,3 +604,300 @@ def test_postgres_health_and_readiness_endpoints(
     finally:
         reset_database_state()
         get_settings.cache_clear()
+
+
+# ---------------------------------------------------------------------------
+# Phase 2B.1 Stage B — Step B2 PostgreSQL Persistence & Reconstruction Tests
+# ---------------------------------------------------------------------------
+
+
+def _b2_pg_payload(*, case_id: str, age: int = 64, active_bleeding: str = "known") -> dict[str, Any]:
+    return {
+        "synthetic_case_id": case_id,
+        "synthetic_data_attestation": True,
+        "schema_version": "0.1.0-wp5",
+        "clinical_question_type": {"state": "known", "value": "acute_vte_treatment"},
+        "age_years": {"state": "known", "value": age, "unit": "years"},
+        "adult_scope_status": {"state": "known", "value": "adult_candidate"},
+        "cancer_diagnosis_status": {"state": "known", "value": "confirmed"},
+        "cancer_activity_status": {"state": "known", "value": "active"},
+        "vte_diagnosis_status": {"state": "known", "value": "objectively_confirmed"},
+        "vte_event_context": {"state": "known", "value": "acute_initial"},
+        "currently_receiving_anticoagulation": {"state": "known", "value": "no"},
+        "active_bleeding_status": (
+            {"state": "known", "value": "absent"}
+            if active_bleeding == "known"
+            else {"state": active_bleeding}
+        ),
+        "platelet_count_10e9_per_l": {"state": "known", "value": 210.0, "unit": "10^9/L"},
+        "pregnancy_status": {"state": "not_applicable"},
+    }
+
+
+def test_postgres_b2_persist_reconstruct_duplicates_and_conflicts(
+    pg_engine: Engine, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PostgreSQL persistence, repeated identical events, HTTP 409 conflicts, and reconstruction."""
+    del pg_engine
+    reset_database_state()
+    get_settings.cache_clear()
+    monkeypatch.setenv("TC_DATABASE_URL", pg_url)
+    get_settings.cache_clear()
+
+    try:
+        with TestClient(app) as client:
+            payload = _b2_pg_payload(case_id="SYNTH-PG-B2-001", age=66)
+            r1 = client.post("/api/v1/evaluations", json=payload)
+            assert r1.status_code == 200
+            b1 = r1.json()
+            assert b1["persistence_status"] == "persisted"
+            assert b1["disposition"] == "completed_mock_only"
+
+            # Repeated identical input appends second immutable audit event preserving single case
+            r2 = client.post("/api/v1/evaluations", json=payload)
+            assert r2.status_code == 200
+            b2 = r2.json()
+            assert b2["case_record_id"] == b1["case_record_id"]
+            assert b2["audit_event_id"] != b1["audit_event_id"]
+            assert b2["output_hash"] == b1["output_hash"]
+
+            # Conflicting input hash on same synthetic_case_id -> 409
+            r_conf = client.post(
+                "/api/v1/evaluations",
+                json=_b2_pg_payload(case_id="SYNTH-PG-B2-001", age=75),
+            )
+            assert r_conf.status_code == 409
+
+            # Single evaluation & full chronological history reconstruction
+            get_eval = client.get(f"/api/v1/evaluations/{b1['audit_event_id']}")
+            assert get_eval.status_code == 200
+            rec = get_eval.json()
+            assert rec["integrity_verified"] is True
+            assert rec["reconstructed_without_reexecution"] is True
+            assert rec["snapshot"]["raw_payload_logged"] is False
+            assert len(rec["registered_component_versions"]) == 7
+
+            get_case = client.get("/api/v1/cases/SYNTH-PG-B2-001")
+            assert get_case.status_code == 200
+            assert get_case.json()["audit_event_count"] == 2
+
+            get_hist = client.get("/api/v1/cases/SYNTH-PG-B2-001/audit")
+            assert get_hist.status_code == 200
+            assert get_hist.json()["total_events"] == 2
+            assert get_hist.json()["integrity_verified_all"] is True
+    finally:
+        reset_database_state()
+        get_settings.cache_clear()
+
+
+def test_postgres_b2_version_checksum_conflict_and_atomic_rollback(
+    pg_engine: Engine, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify component checksum conflict returns 409 and mid-write failure rolls back atomically on PG."""
+    factory = create_session_factory(pg_engine)
+    service = AppendOnlyAuditService()
+    settings = Settings()
+
+    # 1. Seed conflicting ruleset checksum on PG
+    meta = MockRulesEngine(mode="not_configured").ruleset_metadata()
+    with factory() as session, session.begin():
+        service.register_component_version(
+            session,
+            ComponentVersionCreateInput(
+                component_type=ComponentType.RULESET,
+                component_identifier=meta.ruleset_id,
+                version_identifier=meta.ruleset_version,
+                revision_or_checksum="a" * 64,
+            ),
+        )
+
+    reset_database_state()
+    get_settings.cache_clear()
+    monkeypatch.setenv("TC_DATABASE_URL", pg_url)
+    get_settings.cache_clear()
+    try:
+        with TestClient(app) as client:
+            resp = client.post(
+                "/api/v1/evaluations",
+                json=_b2_pg_payload(case_id="SYNTH-PG-CONFLICT-01"),
+            )
+            assert resp.status_code == 409
+
+        with factory() as session:
+            assert session.scalar(select(func.count()).select_from(SyntheticCaseRecord)) == 0
+            assert session.scalar(select(func.count()).select_from(AuditEventRecord)) == 0
+
+        # 2. Mid-transaction persistence error rolls back synthetic_cases & component_versions
+        orch = build_evaluation_orchestrator(settings=settings)
+        pkg = orch.evaluate(_b2_pg_payload(case_id="SYNTH-PG-ROLLBACK-01"))
+        with factory() as session:
+            with pytest.raises(OperationalError), session.begin():
+                orig_append = service.append_event
+                monkeypatch.setattr(
+                    service,
+                    "append_event",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        OperationalError("INSERT", {}, RuntimeError("simulated pg write error"))
+                    ),
+                )
+                service.persist_orchestrated_evaluation(session, pkg.audit_bundle)
+            monkeypatch.setattr(service, "append_event", orig_append)
+
+        with factory() as session:
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(SyntheticCaseRecord)
+                    .where(SyntheticCaseRecord.synthetic_case_id == "SYNTH-PG-ROLLBACK-01")
+                )
+                == 0
+            )
+    finally:
+        reset_database_state()
+        get_settings.cache_clear()
+
+
+def test_postgres_b2_tamper_detection_allowlist_and_version_drift_reconstruction(
+    pg_engine: Engine, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PG JSONB allowlist checks, historical reconstruction under version drift, and tamper failure."""
+    reset_database_state()
+    get_settings.cache_clear()
+    monkeypatch.setenv("TC_DATABASE_URL", pg_url)
+    monkeypatch.setenv("TC_RULES_VERSION", "0.1.0-pg-hist")
+    monkeypatch.setenv("TC_CORPUS_VERSION", "corpus-pg-hist")
+    monkeypatch.setenv("TC_LLM_MODEL_ID", "mock-pg-hist-v1")
+    get_settings.cache_clear()
+
+    try:
+        with TestClient(app) as client:
+            r1 = client.post(
+                "/api/v1/evaluations",
+                json=_b2_pg_payload(case_id="SYNTH-PG-HIST-01", active_bleeding="unknown"),
+            )
+            assert r1.status_code == 200
+            event_id = r1.json()["audit_event_id"]
+
+            # Active Settings version changes must NOT affect historical reconstruction
+            monkeypatch.setenv("TC_RULES_VERSION", "8.8.8-pg-new")
+            monkeypatch.setenv("TC_CORPUS_VERSION", "corpus-pg-new")
+            monkeypatch.setenv("TC_LLM_MODEL_ID", "mock-pg-new-v8")
+            get_settings.cache_clear()
+
+            r_rec = client.get(f"/api/v1/evaluations/{event_id}")
+            assert r_rec.status_code == 200
+            rec = r_rec.json()
+            assert rec["snapshot"]["disposition"] == "blocked_missing_data"
+            assert rec["snapshot"]["versions"]["ruleset"]["version_identifier"] == "0.1.0-pg-hist"
+            assert rec["reconstructed_without_reexecution"] is True
+
+            # Verify stored JSONB row passes allowlist validation and rejects forbidden keys
+            with pg_engine.connect() as conn:
+                stored_meta = conn.execute(
+                    text("SELECT structured_metadata FROM audit_events WHERE id = :id"),
+                    {"id": uuid.UUID(event_id)},
+                ).scalar_one()
+            validated = validate_allowlisted_metadata(stored_meta)
+            assert validated.raw_payload_logged is False
+            bad_meta = dict(stored_meta)
+            bad_meta["raw_payload"] = {"secret": "forbidden"}
+            with pytest.raises(MetadataAllowlistError):
+                validate_allowlisted_metadata(bad_meta)
+
+            # Tamper JSONB snapshot directly in PostgreSQL -> fail closed (HTTP 500)
+            with pg_engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "UPDATE audit_events SET structured_metadata = "
+                        "jsonb_set(structured_metadata, '{disposition_reasons}', '[\"tampered\"]'::jsonb) "
+                        "WHERE id = :id"
+                    ),
+                    {"id": uuid.UUID(event_id)},
+                )
+            r_tampered = client.get(f"/api/v1/evaluations/{event_id}")
+            assert r_tampered.status_code == 500
+
+            # Missing referenced component_versions row -> fails closed cleanly
+            r_clean_2 = client.post(
+                "/api/v1/evaluations",
+                json=_b2_pg_payload(case_id="SYNTH-PG-HIST-02"),
+            )
+            assert r_clean_2.status_code == 200
+            ev_2 = r_clean_2.json()["audit_event_id"]
+            with pg_engine.begin() as conn:
+                conn.execute(
+                    text("DELETE FROM component_versions WHERE component_type = 'verifier'")
+                )
+            assert client.get(f"/api/v1/evaluations/{ev_2}").status_code == 500
+            assert client.get("/api/v1/cases/SYNTH-PG-HIST-02/audit").status_code == 500
+    finally:
+        reset_database_state()
+        get_settings.cache_clear()
+
+
+def test_postgres_b2_db_unavailability_and_concurrency_behaviour(
+    pg_engine: Engine, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PG 503 unavailability behavior and multi-threaded concurrent persistence over SAVEPOINTs."""
+    # 1. Unavailable DB returns 503 safely without leaking credentials
+    reset_database_state()
+    get_settings.cache_clear()
+    monkeypatch.setenv("TC_DATABASE_URL", "postgresql://tc:pg_secret_pw@127.0.0.1:1/missing")
+    monkeypatch.setenv("TC_DATABASE_CONNECT_TIMEOUT_SECONDS", "1")
+    get_settings.cache_clear()
+    try:
+        with TestClient(app) as client:
+            r_down = client.post(
+                "/api/v1/evaluations",
+                json=_b2_pg_payload(case_id="SYNTH-PG-503"),
+            )
+            assert r_down.status_code == 503
+            assert "pg_secret_pw" not in r_down.json()["detail"]
+    finally:
+        reset_database_state()
+        get_settings.cache_clear()
+
+    # 2. Concurrent identical evaluations across 4 threads on real PG (READ COMMITTED + SAVEPOINTs)
+    factory = create_session_factory(pg_engine)
+    service = AppendOnlyAuditService()
+    orch = build_evaluation_orchestrator(settings=Settings())
+    pkg_identical = orch.evaluate(_b2_pg_payload(case_id="SYNTH-PG-CONC-SAME", age=63))
+
+    def _worker_same(_idx: int) -> uuid.UUID:
+        with factory() as session, session.begin():
+            _, event, _ = service.persist_orchestrated_evaluation(
+                session, pkg_identical.audit_bundle
+            )
+            return event.id
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        event_ids = list(pool.map(_worker_same, range(4)))
+
+    assert len(set(event_ids)) == 4
+    with factory() as session:
+        history = service.reconstruct_case_audit_history(session, "SYNTH-PG-CONC-SAME")
+        assert history.total_events == 4
+        assert history.integrity_verified_all is True
+
+    # 3. Concurrent conflicting hashes across threads: at least one succeeds and conflicting raises 409
+    pkg_a = orch.evaluate(_b2_pg_payload(case_id="SYNTH-PG-CONC-DIFF", age=51))
+    pkg_b = orch.evaluate(_b2_pg_payload(case_id="SYNTH-PG-CONC-DIFF", age=79))
+
+    def _worker_diff(bundle_choice: int) -> str:
+        bundle = pkg_a.audit_bundle if bundle_choice % 2 == 0 else pkg_b.audit_bundle
+        try:
+            with factory() as session, session.begin():
+                service.persist_orchestrated_evaluation(session, bundle)
+            return "ok"
+        except Exception as exc:
+            return type(exc).__name__
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(_worker_diff, [0, 1]))
+
+    assert "ok" in outcomes
+    assert "SyntheticCaseConflictError" in outcomes
+    with factory() as session:
+        history_diff = service.reconstruct_case_audit_history(session, "SYNTH-PG-CONC-DIFF")
+        assert history_diff.total_events == 1
+        assert pg_url  # confirm fixture bound cleanly

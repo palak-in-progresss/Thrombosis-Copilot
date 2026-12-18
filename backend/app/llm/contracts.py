@@ -29,6 +29,7 @@ class LLMStatus(str, Enum):
 
     SUCCESS = "success"
     NOT_CONFIGURED = "not_configured"
+    SKIPPED = "skipped"
     FAILED = "failed"
     TIMEOUT = "timeout"
 
@@ -121,8 +122,12 @@ class LLMResponse(BaseModel):
     def _validate_status_and_error(self) -> "LLMResponse":
         if self.status in {LLMStatus.FAILED, LLMStatus.TIMEOUT} and self.error is None:
             raise ValueError(f"status='{self.status.value}' requires an explicit error object.")
-        if self.status == LLMStatus.NOT_CONFIGURED and self.generated_content is not None:
-            raise ValueError("status='not_configured' must have generated_content=None.")
+        if self.status in {LLMStatus.NOT_CONFIGURED, LLMStatus.SKIPPED} and (
+            self.generated_content is not None or self.structured_payload is not None
+        ):
+            raise ValueError(
+                f"status='{self.status.value}' must have generated_content=None and structured_payload=None."
+            )
         return self
 
 

@@ -85,3 +85,21 @@ Stage A remains **blocked** and Stage B will **not** start until you provide con
 1. `SELECT version();` and `SELECT extname, extversion FROM pg_extension WHERE extname = 'vector';`
 2. Clean `alembic upgrade head` against PostgreSQL 16 (`synthetic_cases`, `audit_events`, `component_versions`, constraints, `UUID`, `JSONB`, `RESTRICT` FK)
 3. API `/health` (`200`), `/ready` (`200` on PG head / `503` when unreachable), and `POST /api/v1/cases/evaluate` against live PostgreSQL + DB rollback verification.
+
+
+---
+
+## Stage A Closure Addendum (2026-12-18)
+
+> **Historical Preservation Notice:** Sections 1–7 above preserve the exact pre-CI local verification state recorded on 17 December 2026.
+
+- **Final Stage A Verdict:** **`PASS`** (all infrastructure, migration, PostgreSQL runtime, and CI gates verified).
+- **Verified Commit:** `1081fea6f52d7e9ce7e42b1cde10734c545de90e` (`master`, pushed to `origin` `palak-in-progresss/Thrombosis-Copilot`).
+- **GitHub Actions CI Run:** `50129791507` (`completed / success`, Job `154573701523`).
+- **Live Database & Extension Verified:** **`PostgreSQL 16.16`** (`server_version_num=160016`) and **`pgvector 0.8.7`** (`pg_available_extensions` and `pg_extension`).
+- **Verified Checks:**
+  - Alembic offline SQL check and clean-database `alembic upgrade head` (`20261217_0001`).
+  - **`5/5` PostgreSQL integration tests passed (`0` skipped)** (`PostgreSQL JUnit summary: tests=5, skipped=0, failures=0, errors=0`).
+  - **`53/53` non-PostgreSQL tests passed** (`pip check` clean, `ruff check` clean).
+  - Live Uvicorn HTTP probes: **`GET /health` `200`** and **`GET /ready` `200`** (`migration_status="head"`).
+- **Environment Constraints Upheld:** Host Windows PostgreSQL 18 remained untouched; no local Docker installation or runtime execution was required.

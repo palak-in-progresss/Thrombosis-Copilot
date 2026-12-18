@@ -408,14 +408,20 @@ def test_orchestrator_end_to_end_mocks_version_manifest_and_audit_persistence(
         ),
     )
 
-    pkg = orchestrator.evaluate(_sample_case_payload(with_unknown_and_na=True))
+    orch_payload = _sample_case_payload(with_unknown_and_na=False)
+    orch_payload["cancer_activity_status"] = {"state": "known", "value": "active"}
+    orch_payload["creatinine_clearance_ml_min"] = {"state": "unknown"}
+    orch_payload["pregnancy_status"] = {"state": "not_applicable"}
+    orch_payload["external_risk_score_supplied"] = {"state": "not_applicable"}
+
+    pkg = orchestrator.evaluate(orch_payload)
     res = pkg.result
     bundle = pkg.audit_bundle
 
     assert res.treatment_recommendation_emitted is False
     assert res.clinical_safety_verified is False
     assert res.human_review_status == "pending_clinician_review"
-    assert "active_bleeding_status" in res.unknown_fields_preserved
+    assert "creatinine_clearance_ml_min" in res.unknown_fields_preserved
     assert "pregnancy_status" in res.not_applicable_fields_preserved
     assert res.component_statuses.rules_status == RuleExecutionStatus.NOT_CONFIGURED
     assert res.component_statuses.retrieval_status == RetrievalStatus.SUCCESS
@@ -458,21 +464,27 @@ def test_orchestrator_end_to_end_mocks_version_manifest_and_audit_persistence(
         engine.dispose()
 
 
-def test_orchestrator_handles_component_failures_explicitly_without_fabrication() -> None:
+def test_orchestrator_handles_component_failures_explicitly_without_fabrication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Failing rules, retrieval, LLM, or verifier are reported explicitly without fallback lies."""
+    retriever = MockEvidenceRetriever(mode="not_configured")
 
-    class _ExplodingRetriever:
-        def retrieve(self, _query: RetrievalQuery) -> RetrievalResult:
-            raise RuntimeError("Vector connection dropped")
+    def _exploding_retrieve(_query: RetrievalQuery) -> RetrievalResult:
+        raise RuntimeError("Vector connection dropped")
 
+    monkeypatch.setattr(retriever, "retrieve", _exploding_retrieve)
+
+    payload = _sample_case_payload(case_id="SYNTH-FAIL-01")
+    payload["cancer_activity_status"] = {"state": "known", "value": "active"}
     orchestrator = CaseEvaluationOrchestrator(
         rules_engine=MockRulesEngine(mode="failed", error_message="Rules corrupt"),
-        retriever=_ExplodingRetriever(),
+        retriever=retriever,
         llm_provider=MockLLMProvider(mode="failed", error_message="Gateway offline"),
         claim_verifier=MockClaimVerifier(mode="failed", error_message="Verifier crashed"),
     )
 
-    pkg = orchestrator.evaluate(_sample_case_payload(case_id="SYNTH-FAIL-01"))
+    pkg = orchestrator.evaluate(payload)
     res = pkg.result
     assert res.component_statuses.rules_status == RuleExecutionStatus.FAILED
     assert res.component_statuses.retrieval_status == RetrievalStatus.FAILED
@@ -487,6 +499,6 @@ def test_orchestrator_handles_component_failures_explicitly_without_fabrication(
     assert res.clinical_safety_verified is False
 
     # Also verify existing structural scope summary helpers match
-    req = SyntheticCaseRequest.model_validate(_sample_case_payload(case_id="SYNTH-FAIL-01"))
+    req = SyntheticCaseRequest.model_validate(payload)
     expected_scope, _, _ = assess_structural_scope(req, summarize_missing_and_states(req))
     assert res.scope_status == expected_scope

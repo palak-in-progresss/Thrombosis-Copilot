@@ -8,61 +8,70 @@ Guarantee boundary:
 """
 
 from collections.abc import Sequence
-import re
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import event, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.audit.allowlist import (
+    MetadataAllowlistError,
+    canonical_snapshot_hash,
+    validate_allowlisted_metadata,
+    validate_no_forbidden_metadata,
+)
+from app.audit.errors import (
+    AuditAppendOnlyViolationError,
+    AuditIntegrityError,
+    AuditRecordNotFoundError,
+    AuditServiceError,
+    AuditValidationError,
+    SyntheticCaseConflictError,
+    VersionChecksumConflictError,
+    validate_sha256_hex as _validate_sha256_hex,
+)
 from app.audit.metadata import canonical_sha256
+from app.audit.reconstruction import (
+    get_persisted_case_summary,
+    reconstruct_case_audit_history,
+    reconstruct_evaluation_by_id,
+)
 from app.db.session import managed_transaction
 from app.models.audit import AuditEventRecord
 from app.models.case import SyntheticCaseRecord
 from app.models.version import ComponentType, ComponentVersionRecord
 from app.schemas.case import CaseAuditMetadata, SyntheticCaseRequest
-
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_FORBIDDEN_METADATA_KEYS = frozenset(
-    {
-        "raw_payload",
-        "patient_name",
-        "patient_record",
-        "real_patient_data",
-        "phi",
-        "pii",
-        "ssn",
-        "aadhaar",
-    }
+from app.schemas.reconstruction import (
+    CaseAuditHistoryResponse,
+    PersistedCaseResponse,
+    ReconstructedEvaluationResponse,
 )
 
+if TYPE_CHECKING:
+    from app.orchestration.orchestrator import OrchestratedAuditBundle
 
-class AuditServiceError(RuntimeError):
-    """Base exception for audit persistence errors."""
-
-
-class AuditAppendOnlyViolationError(AuditServiceError):
-    """Raised when an application caller attempts to update or delete an audit event."""
-
-
-class AuditValidationError(AuditServiceError):
-    """Raised when an audit or case payload violates persistence invariants."""
-
-
-def _validate_sha256_hex(value: str, field_name: str) -> str:
-    cleaned = value.strip().lower()
-    if not _SHA256_HEX_RE.match(cleaned):
-        raise ValueError(f"{field_name} must be a 64-character lowercase SHA-256 hex digest.")
-    return cleaned
+__all__ = [
+    "AppendOnlyAuditService",
+    "AuditAppendOnlyViolationError",
+    "AuditEventCreateInput",
+    "AuditIntegrityError",
+    "AuditRecordNotFoundError",
+    "AuditServiceError",
+    "AuditValidationError",
+    "ComponentVersionCreateInput",
+    "SyntheticCaseConflictError",
+    "SyntheticCaseCreateInput",
+    "VersionChecksumConflictError",
+]
 
 
 def _validate_metadata_dict(metadata: dict[str, Any]) -> dict[str, Any]:
-    for key in metadata:
-        if key.strip().lower() in _FORBIDDEN_METADATA_KEYS:
-            raise AuditValidationError(
-                f"Audit structured_metadata must not include forbidden raw/PHI key '{key}'."
-            )
+    try:
+        validate_no_forbidden_metadata(metadata)
+    except MetadataAllowlistError as exc:
+        raise AuditValidationError(str(exc)) from exc
     return dict(metadata)
 
 
@@ -204,6 +213,18 @@ class AppendOnlyAuditService:
     ) -> AuditEventRecord:
         """Insert a new audit event without modifying existing records."""
         sanitized_metadata = _validate_metadata_dict(event_input.structured_metadata)
+        if event_input.event_type == "orchestrated_case_evaluated":
+            try:
+                snapshot = validate_allowlisted_metadata(sanitized_metadata)
+            except MetadataAllowlistError as exc:
+                raise AuditValidationError(str(exc)) from exc
+            if (
+                event_input.output_hash is None
+                or canonical_snapshot_hash(snapshot) != event_input.output_hash
+            ):
+                raise AuditValidationError(
+                    "Orchestrated audit event output_hash does not match canonical allowlisted snapshot."
+                )
         record = AuditEventRecord(
             case_record_id=event_input.case_record_id,
             synthetic_case_id=event_input.synthetic_case_id,
@@ -315,6 +336,193 @@ class AppendOnlyAuditService:
         if component_type is not None:
             stmt = stmt.where(ComponentVersionRecord.component_type == component_type.value)
         return session.scalars(stmt).all()
+
+    def get_case_by_synthetic_id(
+        self, session: Session, synthetic_case_id: str
+    ) -> SyntheticCaseRecord | None:
+        """Look up a synthetic case record by its unique external synthetic_case_id."""
+        stmt = select(SyntheticCaseRecord).where(
+            SyntheticCaseRecord.synthetic_case_id == synthetic_case_id
+        )
+        return session.scalars(stmt).one_or_none()
+
+    def get_or_create_synthetic_case(
+        self,
+        session: Session,
+        case_input: SyntheticCaseCreateInput,
+    ) -> SyntheticCaseRecord:
+        """Return existing matching synthetic case or insert a new one concurrency-safely."""
+        if case_input.is_synthetic_only is not True:
+            raise AuditValidationError("SyntheticCaseCreateInput must assert is_synthetic_only=True.")
+
+        existing = self.get_case_by_synthetic_id(session, case_input.synthetic_case_id)
+        if existing is not None:
+            if existing.is_synthetic_only is not True:
+                raise AuditIntegrityError(
+                    "Existing case record violates synthetic-only attestation invariant."
+                )
+            if existing.canonical_input_sha256 != case_input.canonical_input_sha256:
+                raise SyntheticCaseConflictError(
+                    "Synthetic case ID already exists with a different canonical input hash."
+                )
+            return existing
+
+        try:
+            with managed_transaction(session):
+                record = SyntheticCaseRecord(
+                    synthetic_case_id=case_input.synthetic_case_id,
+                    is_synthetic_only=True,
+                    canonical_input_sha256=case_input.canonical_input_sha256,
+                    input_schema_version=case_input.input_schema_version,
+                    processing_status=case_input.processing_status,
+                )
+                session.add(record)
+                session.flush()
+                return record
+        except IntegrityError as exc:
+            raced = self.get_case_by_synthetic_id(session, case_input.synthetic_case_id)
+            if raced is None:
+                raise AuditValidationError(
+                    "Synthetic case insert failed constraint validation."
+                ) from exc
+            if raced.canonical_input_sha256 != case_input.canonical_input_sha256:
+                raise SyntheticCaseConflictError(
+                    "Synthetic case ID already exists with a different canonical input hash."
+                ) from exc
+            return raced
+
+    def ensure_component_versions(
+        self,
+        session: Session,
+        version_inputs: Sequence[ComponentVersionCreateInput],
+    ) -> list[ComponentVersionRecord]:
+        """Register or verify component version records idempotently inside a transaction."""
+        deduped: dict[tuple[str, str, str], ComponentVersionCreateInput] = {}
+        for item in version_inputs:
+            _validate_metadata_dict(item.structured_metadata)
+            key = (item.component_type.value, item.component_identifier, item.version_identifier)
+            prior = deduped.get(key)
+            if prior is not None and prior.revision_or_checksum != item.revision_or_checksum:
+                raise VersionChecksumConflictError(
+                    "Duplicate component version within request carries conflicting checksums."
+                )
+            deduped[key] = item
+
+        resolved: list[ComponentVersionRecord] = []
+        for key in sorted(deduped):
+            item = deduped[key]
+            stmt = select(ComponentVersionRecord).where(
+                ComponentVersionRecord.component_type == item.component_type.value,
+                ComponentVersionRecord.component_identifier == item.component_identifier,
+                ComponentVersionRecord.version_identifier == item.version_identifier,
+            )
+            existing = session.scalars(stmt).one_or_none()
+            if existing is not None:
+                if existing.revision_or_checksum != item.revision_or_checksum:
+                    raise VersionChecksumConflictError(
+                        "Component version identifier conflicts with an existing checksum."
+                    )
+                resolved.append(existing)
+                continue
+
+            try:
+                with managed_transaction(session):
+                    created = self.register_component_version(session, item, flush=True)
+                    resolved.append(created)
+            except IntegrityError as exc:
+                raced = session.scalars(stmt).one_or_none()
+                if raced is None:
+                    raise AuditValidationError(
+                        "Component version registration failed constraint validation."
+                    ) from exc
+                if raced.revision_or_checksum != item.revision_or_checksum:
+                    raise VersionChecksumConflictError(
+                        "Component version identifier conflicts with an existing checksum."
+                    ) from exc
+                resolved.append(raced)
+
+        return resolved
+
+    def persist_orchestrated_evaluation(
+        self,
+        session: Session,
+        bundle: "OrchestratedAuditBundle",
+    ) -> tuple[SyntheticCaseRecord, AuditEventRecord, list[ComponentVersionRecord]]:
+        """Atomically persist synthetic case, component versions, and immutable audit event."""
+        case_input = bundle.case_create_input
+        event_input = bundle.audit_event_input
+        if case_input.is_synthetic_only is not True:
+            raise AuditValidationError("Only synthetic-only cases may be persisted.")
+        if (
+            event_input.synthetic_case_id is not None
+            and event_input.synthetic_case_id != case_input.synthetic_case_id
+        ):
+            raise AuditValidationError(
+                "Audit event synthetic_case_id does not match case synthetic_case_id."
+            )
+        if event_input.input_hash != case_input.canonical_input_sha256:
+            raise AuditValidationError(
+                "Audit event input_hash must match case canonical_input_sha256."
+            )
+        if event_input.output_hash != bundle.output_snapshot_hash:
+            raise AuditValidationError(
+                "Audit event output_hash must match bundle output_snapshot_hash."
+            )
+        try:
+            snapshot = validate_allowlisted_metadata(event_input.structured_metadata)
+        except MetadataAllowlistError as exc:
+            raise AuditValidationError(str(exc)) from exc
+        if canonical_snapshot_hash(snapshot) != bundle.output_snapshot_hash:
+            raise AuditValidationError(
+                "Allowlisted snapshot canonical digest disagrees with output_snapshot_hash."
+            )
+
+        with managed_transaction(session):
+            case_record = self.get_or_create_synthetic_case(session, case_input)
+            version_records = self.ensure_component_versions(
+                session, bundle.component_version_inputs
+            )
+            linked_event = event_input.model_copy(
+                update={
+                    "case_record_id": case_record.id,
+                    "synthetic_case_id": case_record.synthetic_case_id,
+                }
+            )
+            audit_record = self.append_event(session, linked_event, flush=True)
+            return case_record, audit_record, version_records
+
+    def reconstruct_evaluation(
+        self,
+        session: Session,
+        audit_event_id: uuid.UUID,
+        *,
+        research_notice: str | None = None,
+    ) -> ReconstructedEvaluationResponse:
+        """Reconstruct a single historical evaluation strictly from persisted DB rows."""
+        kwargs = {"research_notice": research_notice} if research_notice is not None else {}
+        return reconstruct_evaluation_by_id(session, audit_event_id, **kwargs)
+
+    def get_case_summary(
+        self,
+        session: Session,
+        synthetic_case_id: str,
+        *,
+        research_notice: str | None = None,
+    ) -> PersistedCaseResponse:
+        """Fetch persisted case metadata and linked audit summary strictly from DB rows."""
+        kwargs = {"research_notice": research_notice} if research_notice is not None else {}
+        return get_persisted_case_summary(session, synthetic_case_id, **kwargs)
+
+    def reconstruct_case_audit_history(
+        self,
+        session: Session,
+        synthetic_case_id: str,
+        *,
+        research_notice: str | None = None,
+    ) -> CaseAuditHistoryResponse:
+        """Verify and reconstruct all chronological audit events for a synthetic case."""
+        kwargs = {"research_notice": research_notice} if research_notice is not None else {}
+        return reconstruct_case_audit_history(session, synthetic_case_id, **kwargs)
 
     def update_event(self, *args: Any, **kwargs: Any) -> None:
         """Explicitly reject update attempts on audit events."""

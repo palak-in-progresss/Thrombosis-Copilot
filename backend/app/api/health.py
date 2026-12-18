@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Response, status
 
 from app.config import Settings, get_settings
 from app.db.session import check_database_readiness
+from app.orchestration.safety import UnsafeConfigurationError, assert_settings_safety_gates
 from app.schemas.health import HealthResponse, ReadinessResponse, RootResponse
 
 router = APIRouter(tags=["system"])
@@ -40,7 +41,23 @@ def readiness_check(
     response: Response,
     settings: Settings = Depends(get_settings),
 ) -> ReadinessResponse:
-    """Verify database connectivity and Alembic schema migration revision."""
+    """Verify runtime safety gates, database connectivity, and Alembic schema revision."""
+    try:
+        assert_settings_safety_gates(settings)
+    except UnsafeConfigurationError as exc:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return ReadinessResponse(
+            status="not_ready",
+            service=settings.app_name,
+            version=settings.app_version,
+            environment=settings.environment,
+            database_status="skipped",
+            migration_status="skipped",
+            current_revision=None,
+            expected_head_revision=None,
+            detail=str(exc),
+        )
+
     probe = check_database_readiness(settings=settings)
     if not probe["ready"]:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE

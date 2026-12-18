@@ -57,3 +57,16 @@
 1. Execute real **PostgreSQL 16 + `pgvector >= 0.8.2`** runtime verification (either by authorizing GitHub Actions CI run against `pgvector/pgvector:0.8.7-pg16`, or via an isolated `TC_TEST_DATABASE_URL` targeting a dedicated PG 16 + `pgvector >= 0.8.2` disposable test DB).
 2. Confirm remote **GitHub Actions CI** completes green (`pip check`, `ruff`, clean PG 16 migration, `5/5` PG tests with `0` skipped, `53/53` unit/mock tests, live `/health` `200` & `/ready` `200`).
 3. Only after both pass, close Stage A and begin **Stage B**.
+
+
+---
+
+## Stage A Closure Addendum (2026-12-18)
+
+> **Historical Preservation Notice:** Sections 1–5 above preserve the exact pre-push read-only code/CI audit findings prior to remote CI execution.
+
+- **Stage A Closure Status:** **`PASS`** — Both remaining pre-closure actions in Section 5 were completed and verified in GitHub Actions Run **`50129791507`** on commit **`1081fea6f52d7e9ce7e42b1cde10734c545de90e`**:
+  - `PostgreSQL 16.16` + `pgvector 0.8.7` verified; clean `alembic upgrade head` (`20261217_0001`).
+  - **`5/5` PostgreSQL integration tests passed (`0` skipped)** and **`53/53` non-PostgreSQL tests passed**.
+  - `pip check` passed, `ruff check` passed, and live Uvicorn `/health` (`200`) & `/ready` (`200`) probes passed.
+  - Host PostgreSQL 18 remained untouched and no local Docker was required.

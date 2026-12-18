@@ -18,6 +18,7 @@ class RuleExecutionStatus(str, Enum):
 
     CONFIGURED_EXECUTED = "configured_executed"
     NOT_CONFIGURED = "not_configured"
+    SKIPPED = "skipped"
     FAILED = "failed"
     INSUFFICIENT_DATA = "insufficient_data"
 
@@ -96,7 +97,11 @@ class RuleExecutionResult(BaseModel):
 
     @model_validator(mode="after")
     def _validate_status_invariants(self) -> "RuleExecutionResult":
-        if self.status in {RuleExecutionStatus.NOT_CONFIGURED, RuleExecutionStatus.FAILED}:
+        if self.status in {
+            RuleExecutionStatus.NOT_CONFIGURED,
+            RuleExecutionStatus.SKIPPED,
+            RuleExecutionStatus.FAILED,
+        }:
             if self.rules_executed:
                 raise ValueError(
                     f"status='{self.status.value}' cannot report rules_executed=True."

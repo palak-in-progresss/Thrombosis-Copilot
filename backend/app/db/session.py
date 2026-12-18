@@ -15,7 +15,7 @@ from alembic.util.exc import CommandError
 from fastapi import Depends
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError, SQLAlchemyError
+from sqlalchemy.exc import ArgumentError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import BACKEND_DIR, Settings, get_settings
@@ -314,6 +314,23 @@ def reset_database_state() -> None:
     _database_manager.dispose()
 
 
+def commit_session_fail_closed(session: Session) -> None:
+    """Commit active transaction before sending an HTTP response, mapping driver outages to 503."""
+    try:
+        if session.in_transaction():
+            session.commit()
+    except (OperationalError, InterfaceError) as exc:
+        if session.in_transaction():
+            session.rollback()
+        raise DatabaseUnavailableError(
+            "Database connection failed while committing transaction."
+        ) from exc
+    except Exception:
+        if session.in_transaction():
+            session.rollback()
+        raise
+
+
 def get_db_session(settings: Settings = Depends(get_settings)) -> Iterator[Session]:
     """FastAPI dependency yielding a transactional database session when DB is available."""
     try:
@@ -327,7 +344,19 @@ def get_db_session(settings: Settings = Depends(get_settings)) -> Iterator[Sessi
         raise DatabaseUnavailableError("Database connection initialization failed.") from exc
 
     try:
-        with session.begin():
-            yield session
+        yield session
+        commit_session_fail_closed(session)
+    except DatabaseUnavailableError:
+        raise
+    except (OperationalError, InterfaceError) as exc:
+        if session.in_transaction():
+            session.rollback()
+        raise DatabaseUnavailableError(
+            "Database connection failed during request execution."
+        ) from exc
+    except Exception:
+        if session.in_transaction():
+            session.rollback()
+        raise
     finally:
         session.close()

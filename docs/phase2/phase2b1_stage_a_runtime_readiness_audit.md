@@ -184,3 +184,20 @@ Stage A remains **`BLOCKED`** until:
 2. PostgreSQL-backed integration checks (not SQLite alone) and **GitHub Actions CI** execute and pass cleanly.
 
 **Stage B must NOT begin until these blockers are resolved.**
+
+
+---
+
+## Stage A Closure Addendum (2026-12-18)
+
+> **Historical Preservation Notice:** Sections 1–6 above preserve the exact pre-CI audit record and historical test notes prior to remote CI execution.
+
+- **Final Stage A Verdict:** **`PASS`** (superseding the pre-CI `BLOCKED` gate above).
+- **Verified Commit & Run:** `1081fea6f52d7e9ce7e42b1cde10734c545de90e` on GitHub Actions Run **`50129791507`** (`completed / success`).
+- **Observed Remote CI Results:**
+  - `PostgreSQL 16.16` (`server_version_num=160016`) + `pgvector 0.8.7` (`0.8.2 <= extversion < 1.0.0`).
+  - Clean-database `alembic upgrade head` (`20261217_0001`).
+  - **`5/5` PostgreSQL integration tests passed (`0` skipped)**.
+  - **`53/53` non-PostgreSQL tests passed**, `pip check` clean, `ruff check` clean.
+  - Live Uvicorn `/health` (`200`) and `/ready` (`200`) probes passed.
+  - Host PostgreSQL 18 untouched; no local Docker required.

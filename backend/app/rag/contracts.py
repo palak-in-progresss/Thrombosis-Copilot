@@ -21,6 +21,7 @@ class RetrievalStatus(str, Enum):
     EMPTY = "empty"
     PARTIAL = "partial"
     NOT_CONFIGURED = "not_configured"
+    SKIPPED = "skipped"
     FAILED = "failed"
 
 
@@ -143,8 +144,10 @@ class RetrievalResult(BaseModel):
     def _validate_result_consistency(self) -> "RetrievalResult":
         if self.status == RetrievalStatus.EMPTY and (not self.executed or self.items):
             raise ValueError("status='empty' requires executed=True and items=[].")
-        if self.status == RetrievalStatus.NOT_CONFIGURED and (self.executed or self.items):
-            raise ValueError("status='not_configured' requires executed=False and items=[].")
+        if self.status in {RetrievalStatus.NOT_CONFIGURED, RetrievalStatus.SKIPPED} and (
+            self.executed or self.items
+        ):
+            raise ValueError(f"status='{self.status.value}' requires executed=False and items=[].")
         if self.status == RetrievalStatus.FAILED:
             if not self.error_message:
                 raise ValueError("status='failed' requires an explicit error_message.")

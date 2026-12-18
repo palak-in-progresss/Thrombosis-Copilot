@@ -1,12 +1,14 @@
 """Shared component-version contracts integrated with `component_versions` and `audit_events`."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.audit.service import ComponentVersionCreateInput
 from app.models.version import ComponentType
 from app.schemas.evaluation import NonEmptyStr
+
+if TYPE_CHECKING:
+    from app.audit.service import ComponentVersionCreateInput
 
 
 class ComponentVersionRef(BaseModel):
@@ -20,8 +22,10 @@ class ComponentVersionRef(BaseModel):
     revision_or_checksum: str | None = None
     structured_metadata: dict[str, Any] = Field(default_factory=dict)
 
-    def to_component_version_input(self) -> ComponentVersionCreateInput:
+    def to_component_version_input(self) -> "ComponentVersionCreateInput":
         """Convert descriptor into an appendable ComponentVersionCreateInput DTO."""
+        from app.audit.service import ComponentVersionCreateInput
+
         return ComponentVersionCreateInput(
             component_type=self.component_type,
             component_identifier=self.component_identifier,
@@ -44,7 +48,7 @@ class PipelineVersionManifest(BaseModel):
     input_schema: ComponentVersionRef
     output_schema: ComponentVersionRef
 
-    def as_component_version_inputs(self) -> list[ComponentVersionCreateInput]:
+    def as_component_version_inputs(self) -> list["ComponentVersionCreateInput"]:
         """Return ordered ComponentVersionCreateInput DTOs covering all 7 component types."""
         return [
             self.ruleset.to_component_version_input(),

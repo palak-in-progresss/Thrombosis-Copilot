@@ -93,7 +93,7 @@ class VerificationBatchResult(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["completed", "partial", "not_configured", "failed"]
+    status: Literal["completed", "partial", "not_configured", "skipped", "failed"]
     verifier_id: NonEmptyStr
     verifier_version: NonEmptyStr
     verification_method: NonEmptyStr
