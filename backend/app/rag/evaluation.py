@@ -59,6 +59,8 @@ class RetrievalMiniEvalReport(BaseModel):
     corpus_checksum: NonEmptyStr
     total_sources: int = Field(ge=0)
     total_chunks: int = Field(ge=0)
+    verified_only_chunks_count: int = Field(ge=0)
+    pending_sources_excluded_by_default: bool
     total_queries: int = Field(ge=0)
     positive_queries_count: int = Field(ge=0)
     positive_queries_hit_rate: float = Field(ge=0.0, le=1.0)
@@ -135,7 +137,20 @@ def run_retrieval_mini_evaluation(
 ) -> RetrievalMiniEvalReport:
     """Run deterministic non-clinical mini-evaluation over the M6 licensed corpus."""
     manifest = load_licensed_corpus(corpus_path or DEFAULT_CORPUS_PATH)
-    active_retriever = retriever or LicensedCorpusRetriever(manifest)
+    strict_runtime_retriever = LicensedCorpusRetriever(
+        manifest,
+        include_pending_licence_verification=False,
+    )
+    pending_sources_excluded = bool(
+        strict_runtime_retriever.excluded_pending_source_ids
+    ) and all(
+        chunk.metadata.get("licence_verification_status") == "verified_in_source_record"
+        for chunk in strict_runtime_retriever.chunks
+    )
+    active_retriever = retriever or LicensedCorpusRetriever(
+        manifest,
+        include_pending_licence_verification=True,
+    )
 
     eval_path = eval_set_path or DEFAULT_RETRIEVAL_EVAL_SET_PATH
     eval_payload = json.loads(eval_path.read_text(encoding="utf-8"))
@@ -241,6 +256,8 @@ def run_retrieval_mini_evaluation(
         corpus_checksum=active_retriever.corpus_checksum,
         total_sources=len(manifest.sources),
         total_chunks=len(chunks),
+        verified_only_chunks_count=len(strict_runtime_retriever.chunks),
+        pending_sources_excluded_by_default=pending_sources_excluded,
         total_queries=len(queries),
         positive_queries_count=pos_count,
         positive_queries_hit_rate=(pos_hits / pos_count) if pos_count else 0.0,

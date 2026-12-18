@@ -43,6 +43,7 @@ from app.rag.contracts import (
     RetrievalResult,
     RetrievalStatus,
 )
+from app.rag.retriever import LicensedCorpusRetriever
 from app.rules.contracts import (
     RuleExecutionRequest,
     RuleExecutionResult,
@@ -500,11 +501,18 @@ class CaseEvaluationOrchestrator:
             )
         return res
 
+    def _configured_retrieval_identity(self) -> tuple[str, RetrievalMethod]:
+        """Return consistent active corpus version and method for executed or skipped retrieval."""
+        if type(self._retriever) is LicensedCorpusRetriever:
+            return self._retriever.corpus_version, RetrievalMethod.BM25
+        return self._settings.corpus_version, RetrievalMethod.MOCK
+
     def _invoke_retrieval(
         self,
         request: SyntheticCaseRequest,
         scope_status: ScopeStatus,
     ) -> RetrievalResult:
+        corpus_version, retrieval_method = self._configured_retrieval_identity()
         query = RetrievalQuery(
             query_text=(
                 f"ASH Topic 6 synthetic research context: {request.clinical_question_type.value.value} "
@@ -513,8 +521,8 @@ class CaseEvaluationOrchestrator:
             case_id=request.synthetic_case_id,
             metadata_filters={"pathway": "ash_topic6_cat"},
             config=RetrievalConfiguration(
-                corpus_version=self._settings.corpus_version,
-                retrieval_method=RetrievalMethod.MOCK,
+                corpus_version=corpus_version,
+                retrieval_method=retrieval_method,
                 top_k=5,
             ),
         )
@@ -523,8 +531,8 @@ class CaseEvaluationOrchestrator:
         except Exception as exc:
             return RetrievalResult(
                 status=RetrievalStatus.FAILED,
-                corpus_version=self._settings.corpus_version,
-                retrieval_method=RetrievalMethod.MOCK,
+                corpus_version=corpus_version,
+                retrieval_method=retrieval_method,
                 executed=False,
                 total_candidates=0,
                 items=[],
@@ -533,8 +541,8 @@ class CaseEvaluationOrchestrator:
         if not isinstance(res, RetrievalResult):
             return RetrievalResult(
                 status=RetrievalStatus.FAILED,
-                corpus_version=self._settings.corpus_version,
-                retrieval_method=RetrievalMethod.MOCK,
+                corpus_version=corpus_version,
+                retrieval_method=retrieval_method,
                 executed=False,
                 total_candidates=0,
                 items=[],
@@ -700,6 +708,7 @@ class CaseEvaluationOrchestrator:
     ) -> tuple[RuleExecutionResult, RetrievalResult, LLMResponse, VerificationBatchResult]:
         rules_meta, _ = self._safe_ruleset_metadata()
         provider_meta, _ = self._safe_provider_metadata()
+        corpus_version, retrieval_method = self._configured_retrieval_identity()
         rules_res = RuleExecutionResult(
             status=RuleExecutionStatus.SKIPPED,
             ruleset=rules_meta,
@@ -712,8 +721,8 @@ class CaseEvaluationOrchestrator:
         )
         retrieval_res = RetrievalResult(
             status=RetrievalStatus.SKIPPED,
-            corpus_version=self._settings.corpus_version,
-            retrieval_method=RetrievalMethod.MOCK,
+            corpus_version=corpus_version,
+            retrieval_method=retrieval_method,
             executed=False,
             total_candidates=0,
             items=[],

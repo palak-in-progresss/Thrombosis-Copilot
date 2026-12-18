@@ -101,14 +101,42 @@ class LicensedCorpusRetriever:
 
     makes_external_calls: ClassVar[bool] = False
 
-    def __init__(self, manifest: LicensedCorpusManifest) -> None:
+    def __init__(
+        self,
+        manifest: LicensedCorpusManifest,
+        *,
+        include_pending_licence_verification: bool = False,
+    ) -> None:
         if not isinstance(manifest, LicensedCorpusManifest):
             raise CorpusIngestionError("LicensedCorpusRetriever requires a valid LicensedCorpusManifest.")
         # Re-validate manifest fail-closed in case a caller passed an altered instance
         validated = LicensedCorpusManifest.model_validate(manifest.model_dump(mode="python"))
         self._manifest = validated
-        self._chunks = validated.build_chunks()
+        self._include_pending_licence_verification = bool(include_pending_licence_verification)
         self._sources = validated.source_map()
+        self._excluded_pending_source_ids = tuple(
+            sorted(
+                src.source_id
+                for src in validated.sources
+                if src.licence_verification_status != "verified_in_source_record"
+            )
+        )
+
+        all_chunks = validated.build_chunks()
+        if self._include_pending_licence_verification:
+            self._chunks = all_chunks
+        else:
+            self._chunks = tuple(
+                ch
+                for ch in all_chunks
+                if ch.metadata.get("licence_verification_status") == "verified_in_source_record"
+            )
+            if not self._chunks:
+                raise CorpusIngestionError(
+                    "No sources with verified licence status ('verified_in_source_record') "
+                    "are available for active corpus retrieval."
+                )
+
         self._checksum = validated.corpus_checksum()
 
         self._doc_tokens: dict[str, Counter[str]] = {}
@@ -134,14 +162,39 @@ class LicensedCorpusRetriever:
         }
 
     @classmethod
-    def from_json_file(cls, path: Path) -> "LicensedCorpusRetriever":
+    def from_json_file(
+        cls,
+        path: Path,
+        *,
+        include_pending_licence_verification: bool = False,
+    ) -> "LicensedCorpusRetriever":
         """Load and validate manifest directly from disk."""
-        return cls(load_licensed_corpus(path))
+        return cls(
+            load_licensed_corpus(path),
+            include_pending_licence_verification=include_pending_licence_verification,
+        )
 
     @classmethod
-    def from_default_corpus(cls) -> "LicensedCorpusRetriever":
-        """Load default M6 CC BY 4.0 prototype corpus."""
-        return cls.from_json_file(DEFAULT_CORPUS_PATH)
+    def from_default_corpus(
+        cls,
+        *,
+        include_pending_licence_verification: bool = False,
+    ) -> "LicensedCorpusRetriever":
+        """Load default M6 CC BY 4.0 corpus (excluding pending-licence sources by default)."""
+        return cls.from_json_file(
+            DEFAULT_CORPUS_PATH,
+            include_pending_licence_verification=include_pending_licence_verification,
+        )
+
+    @property
+    def includes_pending_licence_verification(self) -> bool:
+        """Return whether pending-licence candidate sources were explicitly included (eval-only)."""
+        return self._include_pending_licence_verification
+
+    @property
+    def excluded_pending_source_ids(self) -> tuple[str, ...]:
+        """Return source IDs excluded due to pending human licence verification."""
+        return self._excluded_pending_source_ids
 
     @property
     def corpus_version(self) -> str:
@@ -179,12 +232,21 @@ class LicensedCorpusRetriever:
             raise CorpusIngestionError(
                 f"Chunk '{chunk.chunk_id}' lacks mandatory permitted_usage attribution."
             )
-        if meta.get("licence_verification_status") not in {
+        licence_ver_status = meta.get("licence_verification_status")
+        if licence_ver_status not in {
             "verified_in_source_record",
             "pending_human_verification",
         }:
             raise CorpusIngestionError(
                 f"Chunk '{chunk.chunk_id}' lacks explicit licence_verification_status."
+            )
+        if (
+            not self._include_pending_licence_verification
+            and licence_ver_status != "verified_in_source_record"
+        ):
+            raise CorpusIngestionError(
+                f"Chunk '{chunk.chunk_id}' belongs to source '{chunk.source_id}' whose "
+                "licence verification is still pending and excluded from active retrieval."
             )
         if meta.get("source_inspection_scope") != source.source_inspection_scope:
             raise CorpusIngestionError(

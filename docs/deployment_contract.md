@@ -1,6 +1,6 @@
 # Thrombosis Copilot — Deployment Contract
-**Document Status:** Active Deployment Handoff Specification (Docker-Independent Development + Container-Ready Runtime)  
-**Date:** 17 December 2026  
+**Document Status:** Active Deployment Handoff Specification (Docker-Independent Development + Container-Ready Runtime)
+**Date:** 18 December 2026
 **Project Status:** Non-clinical research prototype — **NOT** validated for patient care.
 
 ---
@@ -56,7 +56,7 @@ All runtime behaviour is configured via `TC_`-prefixed environment variables (al
 | `TC_DATABASE_ECHO` | `false` | Optional | Enables SQLAlchemy SQL echo when `true` (keep `false` in deployed envs). |
 | `TC_DATABASE_POOL_PRE_PING` | `true` | Optional | Enables connection pool liveness pre-ping. |
 | `TC_DATABASE_CONNECT_TIMEOUT_SECONDS` | `5` | Optional (`1–60`) | PostgreSQL connection timeout seconds. |
-| `TC_REQUIRE_PGVECTOR` | `false` (`true` in CI/`.env.example`) | Yes (`true` target) | Fails Alembic migration if PostgreSQL lacks `vector` extension when `true`. |
+| `TC_REQUIRE_PGVECTOR` | `false` (`true` in CI/`.env.example`) | Yes (`true` target) | Enforces `vector` extension (`>=0.8.2`, `<1.0.0`) during both Alembic migration (`0001`) and live `GET /ready` (`pg_extension`). |
 | `TC_LLM_PROVIDER_ID` | `"mock"` | Explicit | LLM gateway identifier (`mock` in current research phase). |
 | `TC_LLM_MODEL_ID` | `"mock-non-clinical-v0"` | Explicit | Model identifier stamped onto audit & version manifests. |
 | `TC_LLM_MODEL_REVISION` | `"local-mock"` | Explicit | Model revision/checksum identifier. |
@@ -67,7 +67,8 @@ All runtime behaviour is configured via `TC_`-prefixed environment variables (al
 | `TC_CORPUS_VERSION` | `"0.0.0-placeholder"` | Explicit | Evidence corpus version identifier. |
 | `TC_VERIFIER_VERSION` | `"0.0.0-placeholder"` | Explicit | Claim verifier version identifier. |
 | `TC_ENABLE_MOCK_PIPELINE_ONLY` | `true` | Safety gate | Must remain `true` until Phase 2B+ / clinician sign-off. |
-| `TC_ENABLE_DATABASE_READINESS_CHECK` | `true` | Optional | Controls whether `GET /ready` checks live DB connectivity and Alembic head. |
+| `TC_ENABLE_LICENSED_CORPUS_RETRIEVAL` | `false` | Optional | When `true`, wires `LicensedCorpusRetriever` (strictly excluding `pending_human_verification` sources) instead of `MockEvidenceRetriever`. |
+| `TC_ENABLE_DATABASE_READINESS_CHECK` | `true` | Optional | Controls whether `GET /ready` checks live DB connectivity, Alembic head, and `pgvector`. |
 | `TC_ENABLE_CLINICAL_RULES_EXECUTION` | `false` | Safety gate | Must remain `false` until clinician-approved rules exist. |
 | `TC_ENABLE_EXTERNAL_LLM_CALLS` | `false` | Safety gate | Blocks external model calls until synthetic/privacy gates authorize. |
 
@@ -107,9 +108,26 @@ All runtime behaviour is configured via `TC_`-prefixed environment variables (al
 - **Liveness (`GET /health`):**
   - Strictly DB-independent. Returns `HTTP 200` (`{"status": "ok", ...}`) whenever the ASGI process is alive. Must **not** fail when PostgreSQL is unreachable.
 - **Readiness (`GET /ready`):**
-  - Queries PostgreSQL (`SELECT 1`) AND verifies the `alembic_version` revision matches the expected head from `backend/alembic.ini`.
-  - Returns **`HTTP 200`** (`status="ready"`, `database_status="ok"`, `migration_status="head"`) only when both succeed.
-  - Returns **`HTTP 503`** (`status="not_ready"`) cleanly without credential leakage when `TC_DATABASE_URL` is missing (`unconfigured`), unreachable (`unavailable`), unmigrated (`uninitialized`), or on a non-head schema revision (`mismatch`).
+  - Verifies runtime safety gates (`assert_settings_safety_gates`), queries PostgreSQL (`SELECT 1`), verifies the `alembic_version` revision matches the expected head(s) from `backend/alembic.ini`, and when `TC_REQUIRE_PGVECTOR=true`, verifies `pg_extension` has `vector` installed with version `>=0.8.2` and `<1.0.0`.
+  - Returns **`HTTP 200`** (`status="ready"`, `database_status="ok"`, `migration_status="head"`, and `pgvector_status="ok"` or `"skipped"`) only when all enabled checks succeed.
+  - Returns **`HTTP 503`** (`status="not_ready"`) cleanly without credential leakage when runtime safety gates fail or `TC_DATABASE_URL` is missing (`unconfigured`), unreachable (`unavailable`), unmigrated (`uninitialized`), on a non-head schema revision (`mismatch`), non-PostgreSQL (`unsupported_dialect`), missing `vector` (`missing`), or outside the supported `pgvector` range (`unsupported_version`).
+
+---
+
+## 6A. Implemented HTTP API Routes
+
+| Method & Path | DB Required | Purpose |
+|---|---|---|
+| `GET /` | No | Service overview and non-clinical research notice |
+| `GET /health` | No | DB-independent liveness probe (`HTTP 200`) |
+| `GET /ready` | Configurable | Safety-gate, PostgreSQL connectivity, Alembic head, and `pgvector` readiness (`HTTP 200` / `503`) |
+| `POST /api/v1/cases/evaluate` | No | Backward-compatible DB-independent walking-skeleton endpoint |
+| `POST /api/v1/evaluations` | Yes | Persisted Stage B safety-gated pipeline evaluation creating case/versions/audit records atomically |
+| `GET /api/v1/evaluations/{audit_event_id}` | Yes | Read-only cryptographic hash & allowlist reconstruction without re-executing live components |
+| `GET /api/v1/cases/{synthetic_case_id}` | Yes | Persisted synthetic case metadata and ordered audit event summaries |
+| `GET /api/v1/cases/{synthetic_case_id}/audit` | Yes | Reconstruct and verify full chronological evaluation history for a synthetic case |
+
+See [frontend_api_contract.md](frontend_api_contract.md) for complete request/response schemas and synthetic examples.
 - **Logging:** Single-line structured JSON (or text via `TC_LOG_FORMAT`) written exclusively to **`stdout`**. Zero local log-file handlers; zero raw patient-like payloads or database passwords logged.
 - **Graceful Shutdown:** On `SIGINT`/`SIGTERM`, FastAPI lifespan shutdown executes `reset_database_state()` cleanly disposing the SQLAlchemy connection pool.
 - **Writable Directories:** None required by the runtime API process (stateless HTTP worker; database owns all persistence). Do **not** couple application state to local filesystem caches.
@@ -131,5 +149,5 @@ Before declaring any deployed or containerised target ready:
 2. PostgreSQL `>= 16` and `pgvector >= 0.8.2` verified (`SELECT extversion FROM pg_extension WHERE extname = 'vector'`).
 3. `alembic upgrade head` completes cleanly on a fresh database and `alembic current` matches head.
 4. `GET /health` returns `200` regardless of DB state; `GET /ready` returns `200` with migrated DB and `503` when pointed to an unreachable/unmigrated DB.
-5. `POST /api/v1/cases/evaluate` preserves non-clinical mock flags (`treatment_recommendation_emitted=false`, `human_review_status="pending_clinician_review"`).
+5. `POST /api/v1/cases/evaluate` and `POST /api/v1/evaluations` preserve non-clinical flags (`treatment_recommendation_emitted=false`, `clinical_safety_verified=false`, `human_review_status="pending_clinician_review"`), and `GET /api/v1/evaluations/{audit_event_id}` returns `integrity_verified=true`.
 6. Zero secrets or PHI appear in `stdout` logs or built container image layers.

@@ -72,6 +72,13 @@ def assert_runtime_safety_gates(
             raise UnsafeConfigurationError(
                 "EvidenceRetriever making external calls is rejected under prototype safety configuration."
             )
+        if type(retriever) is LicensedCorpusRetriever and bool(
+            getattr(retriever, "includes_pending_licence_verification", False)
+        ):
+            raise UnsafeConfigurationError(
+                "LicensedCorpusRetriever with unverified pending-licence sources is rejected "
+                "in runtime orchestration."
+            )
         if type(llm_provider) is not MockLLMProvider:
             raise UnsafeConfigurationError(
                 "Incompatible or subclassed LLMProvider rejected under mock-only prototype configuration."

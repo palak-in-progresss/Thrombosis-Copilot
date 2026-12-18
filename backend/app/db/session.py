@@ -6,6 +6,7 @@ walking-skeleton routes remain usable when PostgreSQL is unavailable or unconfig
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+import re
 from typing import Any
 
 from alembic.config import Config as AlembicConfig
@@ -178,9 +179,58 @@ def get_expected_alembic_head() -> str | None:
     return ",".join(heads) if heads else None
 
 
+def _check_pgvector_readiness(connection: Any, dialect_name: str) -> dict[str, Any]:
+    """Verify pgvector >= 0.8.2 and < 1.0.0 is actually installed on PostgreSQL."""
+    if dialect_name != "postgresql":
+        return {
+            "ok": False,
+            "pgvector_status": "unsupported_dialect",
+            "pgvector_version": None,
+            "detail": (
+                f"TC_REQUIRE_PGVECTOR=true requires PostgreSQL with pgvector, "
+                f"not dialect '{dialect_name}'."
+            ),
+        }
+
+    ext_version = connection.execute(
+        text("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+    ).scalar_one_or_none()
+    if ext_version is None:
+        return {
+            "ok": False,
+            "pgvector_status": "missing",
+            "pgvector_version": None,
+            "detail": (
+                "TC_REQUIRE_PGVECTOR=true requires installed PostgreSQL extension "
+                "'vector' in pg_extension."
+            ),
+        }
+
+    ver_str = str(ext_version).strip()
+    ver_parts = tuple(int(part) for part in re.findall(r"\d+", ver_str))
+    if not ver_parts or ver_parts < (0, 8, 2) or ver_parts >= (1, 0, 0):
+        return {
+            "ok": False,
+            "pgvector_status": "unsupported_version",
+            "pgvector_version": ver_str or None,
+            "detail": (
+                f"Installed pgvector version '{ver_str}' does not satisfy required "
+                "range (>=0.8.2, <1.0.0)."
+            ),
+        }
+
+    return {
+        "ok": True,
+        "pgvector_status": "ok",
+        "pgvector_version": ver_str,
+        "detail": None,
+    }
+
+
 def check_database_readiness(settings: Settings | None = None) -> dict[str, Any]:
-    """Verify database connectivity and Alembic schema migration revision without exposing secrets."""
+    """Verify DB connectivity, Alembic head, and (when enabled) installed pgvector readiness."""
     active_settings = settings or get_settings()
+    fallback_pgvector_status = "unknown" if active_settings.require_pgvector else "skipped"
     try:
         expected_heads = get_expected_alembic_heads()
     except (CommandError, OSError):
@@ -192,6 +242,8 @@ def check_database_readiness(settings: Settings | None = None) -> dict[str, Any]
             "ready": True,
             "database_status": "skipped",
             "migration_status": "skipped",
+            "pgvector_status": "skipped",
+            "pgvector_version": None,
             "current_revision": None,
             "expected_head_revision": expected_head_str,
             "detail": "Database readiness check disabled by configuration flag.",
@@ -202,11 +254,19 @@ def check_database_readiness(settings: Settings | None = None) -> dict[str, Any]
             "ready": False,
             "database_status": "unconfigured",
             "migration_status": "unknown",
+            "pgvector_status": fallback_pgvector_status,
+            "pgvector_version": None,
             "current_revision": None,
             "expected_head_revision": expected_head_str,
             "detail": "TC_DATABASE_URL is not configured.",
         }
 
+    pgvector_probe: dict[str, Any] = {
+        "ok": True,
+        "pgvector_status": "skipped",
+        "pgvector_version": None,
+        "detail": None,
+    }
     try:
         engine = _database_manager.get_engine(settings=active_settings)
         with engine.connect() as connection:
@@ -214,11 +274,16 @@ def check_database_readiness(settings: Settings | None = None) -> dict[str, Any]
             current_heads = tuple(
                 sorted(MigrationContext.configure(connection).get_current_heads())
             )
+            if current_heads and expected_heads and current_heads == expected_heads:
+                if active_settings.require_pgvector:
+                    pgvector_probe = _check_pgvector_readiness(connection, engine.dialect.name)
     except DatabaseConfigurationError:
         return {
             "ready": False,
             "database_status": "unconfigured",
             "migration_status": "unknown",
+            "pgvector_status": fallback_pgvector_status,
+            "pgvector_version": None,
             "current_revision": None,
             "expected_head_revision": expected_head_str,
             "detail": "Database URL configuration is invalid.",
@@ -228,6 +293,8 @@ def check_database_readiness(settings: Settings | None = None) -> dict[str, Any]
             "ready": False,
             "database_status": "unavailable",
             "migration_status": "unknown",
+            "pgvector_status": fallback_pgvector_status,
+            "pgvector_version": None,
             "current_revision": None,
             "expected_head_revision": expected_head_str,
             "detail": f"Database readiness probe failed ({type(exc).__name__}).",
@@ -238,6 +305,8 @@ def check_database_readiness(settings: Settings | None = None) -> dict[str, Any]
             "ready": False,
             "database_status": "ok",
             "migration_status": "uninitialized",
+            "pgvector_status": fallback_pgvector_status,
+            "pgvector_version": None,
             "current_revision": None,
             "expected_head_revision": expected_head_str,
             "detail": "Database connected, but Alembic version table is uninitialized.",
@@ -249,6 +318,8 @@ def check_database_readiness(settings: Settings | None = None) -> dict[str, Any]
             "ready": False,
             "database_status": "ok",
             "migration_status": "mismatch",
+            "pgvector_status": fallback_pgvector_status,
+            "pgvector_version": None,
             "current_revision": current_rev_str,
             "expected_head_revision": expected_head_str,
             "detail": (
@@ -257,10 +328,24 @@ def check_database_readiness(settings: Settings | None = None) -> dict[str, Any]
             ),
         }
 
+    if not pgvector_probe["ok"]:
+        return {
+            "ready": False,
+            "database_status": "ok",
+            "migration_status": "head",
+            "pgvector_status": pgvector_probe["pgvector_status"],
+            "pgvector_version": pgvector_probe["pgvector_version"],
+            "current_revision": current_rev_str,
+            "expected_head_revision": expected_head_str,
+            "detail": pgvector_probe["detail"],
+        }
+
     return {
         "ready": True,
         "database_status": "ok",
         "migration_status": "head",
+        "pgvector_status": pgvector_probe["pgvector_status"],
+        "pgvector_version": pgvector_probe["pgvector_version"],
         "current_revision": current_rev_str,
         "expected_head_revision": expected_head_str,
         "detail": "Database reachable and schema matches expected Alembic head(s).",

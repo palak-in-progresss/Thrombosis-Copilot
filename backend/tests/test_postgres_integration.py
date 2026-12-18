@@ -511,8 +511,9 @@ def test_postgres_health_and_readiness_endpoints(
     reset_database_state()
     get_settings.cache_clear()
     try:
-        # 1. Valid migrated PostgreSQL -> /health 200 and /ready 200
+        # 1. Valid migrated PostgreSQL with TC_REQUIRE_PGVECTOR=true -> /health 200 and /ready 200
         monkeypatch.setenv("TC_DATABASE_URL", pg_url)
+        monkeypatch.setenv("TC_REQUIRE_PGVECTOR", "true")
         get_settings.cache_clear()
         with TestClient(app) as client:
             assert client.get("/health").status_code == 200
@@ -522,6 +523,8 @@ def test_postgres_health_and_readiness_endpoints(
             assert body["status"] == "ready"
             assert body["database_status"] == "ok"
             assert body["migration_status"] == "head"
+            assert body["pgvector_status"] == "ok"
+            assert body["pgvector_version"] is not None
             assert body["current_revision"] == expected_head
 
         # 2. Unconfigured DB -> /health 200 and /ready 503

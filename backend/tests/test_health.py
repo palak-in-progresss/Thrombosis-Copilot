@@ -183,3 +183,132 @@ def test_readiness_handles_multiple_alembic_heads_safely(
     finally:
         reset_database_state()
         get_settings.cache_clear()
+
+
+def test_readiness_enforces_pgvector_extension_and_version_when_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TC_REQUIRE_PGVECTOR=true rejects non-PG dialects and verifies >=0.8.2,<1.0.0 on PostgreSQL."""
+    sqlite_file = tmp_path / "pgvec_check.db"
+    db_url = f"sqlite+pysqlite:///{sqlite_file.as_posix()}"
+
+    reset_database_state()
+    get_settings.cache_clear()
+    try:
+        cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+        cfg.set_main_option("sqlalchemy.url", db_url)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            command.upgrade(cfg, "head")
+
+        monkeypatch.setenv("TC_DATABASE_URL", db_url)
+        monkeypatch.setenv("TC_REQUIRE_PGVECTOR", "true")
+        get_settings.cache_clear()
+
+        with TestClient(app) as client:
+            # 1. SQLite with TC_REQUIRE_PGVECTOR=true must fail closed (503)
+            r_sqlite = client.get("/ready")
+            assert r_sqlite.status_code == 503
+            body_sqlite = r_sqlite.json()
+            assert body_sqlite["status"] == "not_ready"
+            assert body_sqlite["pgvector_status"] == "unsupported_dialect"
+
+            # 2. Direct readiness helper verification against simulated PostgreSQL extversion results
+            from app.db.session import _check_pgvector_readiness
+
+            class _FakeResult:
+                def __init__(self, val: str | None) -> None:
+                    self._val = val
+
+                def scalar_one_or_none(self) -> str | None:
+                    return self._val
+
+            class _FakeConn:
+                def __init__(self, val: str | None) -> None:
+                    self._val = val
+
+                def execute(self, _stmt: object) -> _FakeResult:
+                    return _FakeResult(self._val)
+
+            missing = _check_pgvector_readiness(_FakeConn(None), "postgresql")
+            assert missing["ok"] is False
+            assert missing["pgvector_status"] == "missing"
+
+            too_old = _check_pgvector_readiness(_FakeConn("0.8.1"), "postgresql")
+            assert too_old["ok"] is False
+            assert too_old["pgvector_status"] == "unsupported_version"
+
+            too_new = _check_pgvector_readiness(_FakeConn("1.0.0"), "postgresql")
+            assert too_new["ok"] is False
+            assert too_new["pgvector_status"] == "unsupported_version"
+
+            unparseable = _check_pgvector_readiness(_FakeConn("dev"), "postgresql")
+            assert unparseable["ok"] is False
+            assert unparseable["pgvector_status"] == "unsupported_version"
+
+            lower_bound = _check_pgvector_readiness(_FakeConn("0.8.2"), "postgresql")
+            assert lower_bound["ok"] is True
+            assert lower_bound["pgvector_status"] == "ok"
+            assert lower_bound["pgvector_version"] == "0.8.2"
+
+            valid = _check_pgvector_readiness(_FakeConn("0.8.7"), "postgresql")
+            assert valid["ok"] is True
+            assert valid["pgvector_status"] == "ok"
+            assert valid["pgvector_version"] == "0.8.7"
+
+            # 3. HTTP /ready propagates missing and unsupported pgvector versions as 503
+            from types import SimpleNamespace
+            from app.db.session import get_database_manager
+
+            expected_head = get_expected_alembic_head()
+            assert expected_head is not None
+            fake_pg_version: dict[str, str | None] = {"val": None}
+
+            class _PgSimConn:
+                def __enter__(self) -> "_PgSimConn":
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def execute(self, _stmt: object) -> _FakeResult:
+                    return _FakeResult(fake_pg_version["val"])
+
+            class _PgSimEngine:
+                dialect = SimpleNamespace(name="postgresql")
+
+                def connect(self) -> _PgSimConn:
+                    return _PgSimConn()
+
+            monkeypatch.setattr(
+                get_database_manager(),
+                "get_engine",
+                lambda *, settings=None: _PgSimEngine(),
+            )
+            monkeypatch.setattr(
+                "app.db.session.MigrationContext.configure",
+                lambda _conn: SimpleNamespace(get_current_heads=lambda: (expected_head,)),
+            )
+
+            r_missing_http = client.get("/ready")
+            assert r_missing_http.status_code == 503
+            assert r_missing_http.json()["pgvector_status"] == "missing"
+
+            fake_pg_version["val"] = "0.8.1"
+            r_old_http = client.get("/ready")
+            assert r_old_http.status_code == 503
+            assert r_old_http.json()["pgvector_status"] == "unsupported_version"
+
+            # 4. TC_ENABLE_DATABASE_READINESS_CHECK=false skips DB & pgvector checks cleanly (200)
+            monkeypatch.setenv("TC_ENABLE_DATABASE_READINESS_CHECK", "false")
+            get_settings.cache_clear()
+            r_disabled = client.get("/ready")
+            assert r_disabled.status_code == 200
+            body_disabled = r_disabled.json()
+            assert body_disabled["status"] == "ready"
+            assert body_disabled["database_status"] == "skipped"
+            assert body_disabled["migration_status"] == "skipped"
+            assert body_disabled["pgvector_status"] == "skipped"
+    finally:
+        reset_database_state()
+        get_settings.cache_clear()

@@ -18,7 +18,6 @@ from app.orchestration import (
     UnsafeConfigurationError,
     build_evaluation_orchestrator,
 )
-from app.orchestration.factory import get_evaluation_orchestrator
 from app.rag import (
     DEFAULT_CORPUS_PATH,
     CorpusIngestionError,
@@ -185,8 +184,34 @@ def test_deterministic_chunk_ids_and_duplicate_rejection() -> None:
 
 
 def test_retrieval_ranking_provenance_and_empty_results() -> None:
-    """Retriever ranks relevant CC BY 4.0 chunks cleanly and returns EMPTY on no match."""
-    retriever = LicensedCorpusRetriever.from_default_corpus()
+    """Default retriever excludes pending-licence sources; eval mode indexes all 12 chunks and handles EMPTY."""
+    default_retriever = LicensedCorpusRetriever.from_default_corpus()
+    assert default_retriever.includes_pending_licence_verification is False
+    assert default_retriever.excluded_pending_source_ids == (
+        "SRC-WP1-028",
+        "SRC-WP1-052",
+        "SRC-WP6-010",
+    )
+    assert len(default_retriever.chunks) == 3
+    assert {c.source_id for c in default_retriever.chunks} == {"SRC-ADD-008"}
+
+    pending_filter_res = default_retriever.retrieve(
+        RetrievalQuery(
+            query_text="DOAC versus LMWH recurrent VTE meta-analysis",
+            metadata_filters={"source_id": "SRC-WP1-028"},
+            config=RetrievalConfiguration(
+                corpus_version=default_retriever.corpus_version,
+                retrieval_method=RetrievalMethod.BM25,
+                top_k=5,
+            ),
+        )
+    )
+    assert pending_filter_res.status == RetrievalStatus.EMPTY
+    assert pending_filter_res.items == []
+
+    retriever = LicensedCorpusRetriever.from_default_corpus(
+        include_pending_licence_verification=True
+    )
     assert isinstance(retriever, EvidenceRetriever)
 
     q_meta = RetrievalQuery(
@@ -260,16 +285,83 @@ def test_malformed_evidence_and_runtime_safety_subclass_rejection() -> None:
             retriever=_SubclassedLicensedRetriever(load_licensed_corpus()),
         )
 
+    # Pending-licence corpus retriever is rejected from runtime orchestration even on exact class
+    with pytest.raises(UnsafeConfigurationError, match="pending-licence"):
+        build_evaluation_orchestrator(
+            settings=Settings(),
+            retriever=LicensedCorpusRetriever.from_default_corpus(
+                include_pending_licence_verification=True
+            ),
+        )
 
-def test_orchestration_and_persistence_compatibility_with_licensed_corpus() -> None:
-    """LicensedCorpusRetriever integrates cleanly with CaseEvaluationOrchestrator & Step B2 persistence."""
-    retriever = LicensedCorpusRetriever.from_default_corpus()
-    orch = build_evaluation_orchestrator(settings=Settings(), retriever=retriever)
+
+def test_factory_translates_corpus_ingestion_error_to_unsafe_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Factory & HTTP /evaluations fail closed with UnsafeConfigurationError/503 if corpus fails load."""
+    from app.config import get_settings
+
+    def _corrupt_corpus(*_a: Any, **_kw: Any) -> Any:
+        raise CorpusIngestionError("simulated missing/corrupt manifest")
+
+    monkeypatch.setattr(LicensedCorpusRetriever, "from_default_corpus", _corrupt_corpus)
+    with pytest.raises(UnsafeConfigurationError, match="Licensed corpus initialization failed"):
+        build_evaluation_orchestrator(
+            settings=Settings(enable_licensed_corpus_retrieval=True),
+        )
 
     engine = _sqlite_engine()
     _, dep = _override_db(engine)
     app.dependency_overrides[get_db_session] = dep
-    app.dependency_overrides[get_evaluation_orchestrator] = lambda: orch
+    get_settings.cache_clear()
+    monkeypatch.setenv("TC_ENABLE_LICENSED_CORPUS_RETRIEVAL", "true")
+    get_settings.cache_clear()
+    try:
+        with TestClient(app) as client:
+            resp = client.post(
+                "/api/v1/evaluations",
+                json={
+                    "synthetic_case_id": "SYNTH-M6-CORRUPT-LOAD",
+                    "synthetic_data_attestation": True,
+                    "schema_version": "0.1.0-wp5",
+                    "clinical_question_type": {"state": "known", "value": "acute_vte_treatment"},
+                    "age_years": {"state": "known", "value": 63, "unit": "years"},
+                    "adult_scope_status": {"state": "known", "value": "adult_candidate"},
+                    "cancer_diagnosis_status": {"state": "known", "value": "confirmed"},
+                    "cancer_activity_status": {"state": "known", "value": "active"},
+                    "vte_diagnosis_status": {"state": "known", "value": "objectively_confirmed"},
+                    "currently_receiving_anticoagulation": {"state": "known", "value": "no"},
+                    "active_bleeding_status": {"state": "known", "value": "absent"},
+                    "platelet_count_10e9_per_l": {"state": "known", "value": 195.0, "unit": "10^9/L"},
+                    "pregnancy_status": {"state": "not_applicable"},
+                },
+            )
+            assert resp.status_code == 503
+    finally:
+        app.dependency_overrides.clear()
+        get_settings.cache_clear()
+        engine.dispose()
+
+
+def test_orchestration_and_persistence_compatibility_with_licensed_corpus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Settings-driven factory wires verified-only corpus cleanly through API persistence & reconstruction."""
+    from app.config import get_settings
+    from app.rag import MockEvidenceRetriever
+
+    # Default Settings keeps MockEvidenceRetriever (not_configured)
+    default_orch = build_evaluation_orchestrator(settings=Settings())
+    assert isinstance(default_orch._retriever, MockEvidenceRetriever)
+
+    # Explicit TC_ENABLE_LICENSED_CORPUS_RETRIEVAL=true wires active verified-only LicensedCorpusRetriever
+    get_settings.cache_clear()
+    monkeypatch.setenv("TC_ENABLE_LICENSED_CORPUS_RETRIEVAL", "true")
+    get_settings.cache_clear()
+
+    engine = _sqlite_engine()
+    _, dep = _override_db(engine)
+    app.dependency_overrides[get_db_session] = dep
 
     payload = {
         "synthetic_case_id": "SYNTH-M6-ORCH-01",
@@ -297,6 +389,11 @@ def test_orchestration_and_persistence_compatibility_with_licensed_corpus() -> N
             assert body["persistence_status"] == "persisted"
             assert body["retrieval_result"]["status"] == RetrievalStatus.SUCCESS.value
             assert body["retrieval_result"]["items"]
+            # Pending sources are excluded; only verified_in_source_record SRC-ADD-008 is served
+            assert all(
+                item["chunk"]["source_id"] == "SRC-ADD-008"
+                for item in body["retrieval_result"]["items"]
+            )
             assert body["retrieval_result"]["items"][0]["supports_claim_verified"] is False
             assert body["treatment_recommendation_emitted"] is False
             assert body["clinical_safety_verified"] is False
@@ -308,8 +405,50 @@ def test_orchestration_and_persistence_compatibility_with_licensed_corpus() -> N
             complete_payload.pop("hepatic_function_status")
             resp_ok = client.post("/api/v1/evaluations", json=complete_payload)
             assert resp_ok.status_code == 200
-            assert resp_ok.json()["disposition"] == PipelineDisposition.COMPLETED_MOCK_ONLY.value
-            assert resp_ok.json()["retrieval_result"]["status"] == RetrievalStatus.SUCCESS.value
+            ok_body = resp_ok.json()
+            assert ok_body["disposition"] == PipelineDisposition.COMPLETED_MOCK_ONLY.value
+            assert ok_body["retrieval_result"]["status"] == RetrievalStatus.SUCCESS.value
+            assert ok_body["retrieval_result"]["corpus_version"] == "m6-ccby4-v0.1.0"
+            assert ok_body["retrieval_result"]["retrieval_method"] == "bm25"
+            assert ok_body["versions"]["evidence_corpus"]["version_identifier"] == "m6-ccby4-v0.1.0"
+
+            # REFUSED & BLOCKED_MISSING_DATA preserve m6 corpus version & method while skipped
+            refused_payload = dict(complete_payload)
+            refused_payload["synthetic_case_id"] = "SYNTH-M6-ORCH-REFUSED"
+            refused_payload["clinical_question_type"] = {
+                "state": "known",
+                "value": "primary_prophylaxis",
+            }
+            resp_refused = client.post("/api/v1/evaluations", json=refused_payload)
+            assert resp_refused.status_code == 200
+            refused_body = resp_refused.json()
+            assert refused_body["disposition"] == PipelineDisposition.REFUSED.value
+            assert refused_body["retrieval_result"]["status"] == RetrievalStatus.SKIPPED.value
+            assert refused_body["retrieval_result"]["executed"] is False
+            assert refused_body["retrieval_result"]["items"] == []
+            assert refused_body["retrieval_result"]["corpus_version"] == "m6-ccby4-v0.1.0"
+            assert refused_body["retrieval_result"]["retrieval_method"] == "bm25"
+            assert (
+                refused_body["versions"]["evidence_corpus"]["version_identifier"]
+                == "m6-ccby4-v0.1.0"
+            )
+
+            blocked_payload = dict(complete_payload)
+            blocked_payload["synthetic_case_id"] = "SYNTH-M6-ORCH-BLOCKED"
+            blocked_payload["active_bleeding_status"] = {"state": "unknown"}
+            resp_blocked = client.post("/api/v1/evaluations", json=blocked_payload)
+            assert resp_blocked.status_code == 200
+            blocked_body = resp_blocked.json()
+            assert blocked_body["disposition"] == PipelineDisposition.BLOCKED_MISSING_DATA.value
+            assert blocked_body["retrieval_result"]["status"] == RetrievalStatus.SKIPPED.value
+            assert blocked_body["retrieval_result"]["executed"] is False
+            assert blocked_body["retrieval_result"]["items"] == []
+            assert blocked_body["retrieval_result"]["corpus_version"] == "m6-ccby4-v0.1.0"
+            assert blocked_body["retrieval_result"]["retrieval_method"] == "bm25"
+            assert (
+                blocked_body["versions"]["evidence_corpus"]["version_identifier"]
+                == "m6-ccby4-v0.1.0"
+            )
 
             rec = client.get(f"/api/v1/evaluations/{body['audit_event_id']}")
             assert rec.status_code == 200
@@ -317,12 +456,8 @@ def test_orchestration_and_persistence_compatibility_with_licensed_corpus() -> N
             assert rec_body["integrity_verified"] is True
             assert rec_body["reconstructed_without_reexecution"] is True
             provenance_item = rec_body["snapshot"]["retrieval_provenance"]["items"][0]
-            assert provenance_item["source_id"] in {
-                "SRC-ADD-008",
-                "SRC-WP1-028",
-                "SRC-WP6-010",
-                "SRC-WP1-052",
-            }
+            assert provenance_item["source_id"] == "SRC-ADD-008"
+            assert provenance_item["licence_verification_status"] == "verified_in_source_record"
             assert provenance_item["title"]
             assert provenance_item["authors"]
             assert provenance_item["source_url"]
@@ -334,6 +469,7 @@ def test_orchestration_and_persistence_compatibility_with_licensed_corpus() -> N
             assert "https://creativecommons.org/licenses/by/4.0/" in provenance_item["citation"]
     finally:
         app.dependency_overrides.clear()
+        get_settings.cache_clear()
         engine.dispose()
 
 
@@ -427,6 +563,8 @@ def test_retrieval_mini_evaluation_metrics_and_invariants() -> None:
     report = run_retrieval_mini_evaluation()
     assert report.total_sources == 4
     assert report.total_chunks == 12
+    assert report.verified_only_chunks_count == 3
+    assert report.pending_sources_excluded_by_default is True
     assert report.positive_queries_count == 6
     assert report.empty_queries_count == 3
     assert report.positive_queries_hit_rate == 1.0

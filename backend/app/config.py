@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     corpus_version: str = "0.0.0-placeholder"
     verifier_version: str = "0.0.0-placeholder"
     enable_mock_pipeline_only: bool = True
+    enable_licensed_corpus_retrieval: bool = False
     enable_database_readiness_check: bool = True
     enable_clinical_rules_execution: bool = False
     enable_external_llm_calls: bool = False

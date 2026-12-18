@@ -6,9 +6,15 @@ from app.config import Settings, get_settings
 from app.llm.contracts import LLMProvider
 from app.llm.mock import MockLLMProvider
 from app.orchestration.orchestrator import CaseEvaluationOrchestrator
-from app.orchestration.safety import assert_runtime_safety_gates, assert_settings_safety_gates
+from app.orchestration.safety import (
+    UnsafeConfigurationError,
+    assert_runtime_safety_gates,
+    assert_settings_safety_gates,
+)
 from app.rag.contracts import EvidenceRetriever
+from app.rag.corpus import CorpusIngestionError
 from app.rag.mock import MockEvidenceRetriever
+from app.rag.retriever import LicensedCorpusRetriever
 from app.rules.contracts import RulesEngine
 from app.rules.mock import MockRulesEngine
 from app.verification.contracts import ClaimVerifier
@@ -24,10 +30,20 @@ def build_pipeline_components(
         mode="not_configured",
         ruleset_version=settings.rules_version,
     )
-    retriever = MockEvidenceRetriever(
-        mode="not_configured",
-        corpus_version=settings.corpus_version,
-    )
+    if settings.enable_licensed_corpus_retrieval:
+        try:
+            retriever: EvidenceRetriever = LicensedCorpusRetriever.from_default_corpus(
+                include_pending_licence_verification=False
+            )
+        except CorpusIngestionError as exc:
+            raise UnsafeConfigurationError(
+                "Licensed corpus initialization failed safety/licence validation."
+            ) from exc
+    else:
+        retriever = MockEvidenceRetriever(
+            mode="not_configured",
+            corpus_version=settings.corpus_version,
+        )
     llm_provider = MockLLMProvider.from_settings(settings)
     claim_verifier = MockClaimVerifier(
         mode="not_evaluated",

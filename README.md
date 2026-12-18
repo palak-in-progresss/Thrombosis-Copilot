@@ -1,100 +1,162 @@
 # Thrombosis Copilot
 
-**Research prototype only — not intended for clinical use or autonomous prescribing.**
+**Research prototype only — not intended for clinical use, patient care, diagnosis, or autonomous prescribing.**
 
-Thrombosis Copilot is a research prototype of an antithrombotic clinical decision-support application. Its purpose is to explore safe, traceable, clinician-reviewed decision support using deterministic clinical rules paired with grounded evidence retrieval and structured reporting.
+Thrombosis Copilot is a technical research prototype exploring evidence-attributed, fail-closed, and cryptographically reconstructable clinical decision-support architectures around **ASH Topic 6 — DOACs in cancer-associated thrombosis (CAT)**.
 
-## Research-Prototype Limitations
+> **Core design principle:** *The rules engine decides, the LLM explains, and the system refuses when it cannot do either safely.*
 
-- **Not a medical device or clinical tool:** This software is strictly a research prototype. It must **not** be used for real-world clinical care, patient management, diagnosis, or autonomous prescribing.
-- **Synthetic data only:** No real patient data (PHI/PII) may be entered into, stored in, or transmitted by this prototype.
-- **Current stage (Foundation):** Only the repository layout, backend health endpoints, test harness, and Docker Compose skeleton are implemented. No clinical rules, risk calculators, drug-interaction tables, or medication recommendations exist yet.
+In Prototype v0.1, clinical rules execution, external LLM inference, and clinician approvals remain **disabled or pending**. All pipeline responses explicitly emit `clinical_safety_verified=false`, `treatment_recommendation_emitted=false`, and `human_review_status="pending_clinician_review"`.
 
-## Architecture Intentions
+---
 
-The system is designed around one core separation of responsibilities:
+## Architecture & Component Boundaries
 
-> **The rules engine decides, the LLM explains, and the system refuses when it cannot do either safely.**
+```text
+Synthetic Intake (known / unknown / not_applicable)
+   │
+   ▼
+[Safety Gates] ── unsafe flags / subclassed adapters / pending-licence corpus ──▶ HTTP 503 (Fail Closed)
+   │
+   ▼
+[Scope & Missing-Data Guard] ── out-of-scope / bad citations ──▶ refused (downstream skipped)
+   │                         └── core unknown / insufficient  ──▶ blocked_missing_data (downstream skipped)
+   ▼
+[MockRulesEngine] ──▶ [EvidenceRetriever (Mock | Verified CC BY 4.0 BM25)] ──▶ [MockLLMProvider] ──▶ [MockClaimVerifier]
+   │
+   ▼
+[Deterministic Disposition: failed > refused > blocked_missing_data > degraded > completed_mock_only]
+   │
+   ▼
+[Atomic PostgreSQL Audit Persistence] (synthetic_cases + component_versions + append-only audit_events)
+   │
+   ▼
+[Read-Only Historical Reconstruction] (GET /api/v1/evaluations/{audit_event_id} verifies hashes & versions without re-running)
+```
 
-- **Deterministic Rules Engine (`backend/app/rules/`):** Encodes clinician-reviewed eligibility checks, applicability guards, calculations, and contraindications as versioned YAML rules + Python calculators. Missing required inputs must result in refusal/withholding rather than assumed normal values.
-- **Traceable RAG (`backend/app/rag/`):** Retrieves guideline and clinical trial passages from PostgreSQL + `pgvector` (`0.8.7` with hybrid full-text and vector search) with full source, section, version, and date metadata intact.
-- **Constrained LLM & Verifier (`backend/app/llm/`):** Converts deterministic rule outputs and retrieved evidence chunks into structured explanations without introducing independent dosing rules, numbers, or recommendations, verified against cited sources.
-- **Audit Logging (`backend/app/audit/`):** Records input hashes, rule versions, evidence IDs/versions, model/prompt versions, and output hashes for full reproducibility.
-- **Typed Schemas & API (`backend/app/schemas/`, `backend/app/api/`):** FastAPI + Pydantic v2 boundaries with explicit field states (`known`, `unknown`, `not_applicable`).
-- **Frontend (`frontend/`):** Directory reserved for the future Next.js + React + TypeScript interface.
+- **Strict concrete-type safety gates (`backend/app/orchestration/safety.py`):** Rejects `TC_ENABLE_CLINICAL_RULES_EXECUTION=true`, `TC_ENABLE_EXTERNAL_LLM_CALLS=true`, non-mock providers, subclasses, duck-typed fakes, and pending-licence corpus retrievers.
+- **Tri-state intake (`backend/app/schemas/case.py`):** Explicitly preserves `known`, `unknown`, and `not_applicable`; missing data is never silently coerced to normal.
+- **Deterministic BM25 corpus retrieval (`backend/app/rag/`):** Disabled by default (`TC_ENABLE_LICENSED_CORPUS_RETRIEVAL=false` uses `MockEvidenceRetriever`). When enabled, serves only licence-verified derived-summary chunks (`SRC-ADD-008`) while excluding pending-licence sources (`SRC-WP6-010`, `SRC-WP1-028`, `SRC-WP1-052`) and copyright-restricted sources (`SRC-CH-001`, `SRC-ADD-001`, `SRC-ADD-003`, `SRC-ADD-004`).
+- **Allowlisted non-PHI audit ledger (`backend/app/audit/`):** Enforces SHA-256 `input_hash` and `output_hash` verification, 64 KB cap, recursive forbidden-key/PHI/URI checks, and append-only ORM protection.
+
+---
 
 ## Repository Structure
 
 ```text
 .
+├── .github/workflows/ci.yml              # GitHub Actions CI (non-PG checks + PG16/pgvector 0.8.7 suite)
+├── .env.example                          # Non-secret environment template (TC_* variables)
 ├── backend/
+│   ├── alembic/                          # Alembic database migrations (head: 20261217_0001)
 │   ├── app/
-│   │   ├── api/          # FastAPI route modules
-│   │   ├── audit/        # Audit log writer (planned)
-│   │   ├── llm/          # Provider interface, prompts, verifier (planned)
-│   │   ├── rag/          # Ingestion, chunking, retrieval (planned)
-│   │   ├── rules/        # Calculators, YAML rulesets, engine (planned)
-│   │   ├── schemas/      # Pydantic v2 models
-│   │   ├── config.py     # Settings via pydantic-settings
-│   │   └── main.py       # FastAPI app entry point
-│   ├── tests/            # pytest suite
-│   ├── Dockerfile
+│   │   ├── api/                          # FastAPI routes: /, /health, /ready, /cases/*, /evaluations/*
+│   │   ├── audit/                        # Allowlist snapshot, append-only service, read-only reconstruction
+│   │   ├── db/                           # SQLAlchemy 2.x engine, session, readiness & pgvector checks
+│   │   ├── evaluation/                   # Evaluation schemas & metrics
+│   │   ├── llm/                          # Provider-independent LLM contracts & MockLLMProvider
+│   │   ├── models/                       # synthetic_cases, audit_events, component_versions ORM tables
+│   │   ├── orchestration/                # CaseEvaluationOrchestrator, DI factory, runtime safety gates
+│   │   ├── rag/                          # Corpus manifest, CC BY 4.0 governance, BM25 retriever, mini-eval
+│   │   ├── rules/                        # Structural scope & tri-state checker + MockRulesEngine
+│   │   ├── schemas/                      # Pydantic v2 API request/response/version contracts
+│   │   ├── verification/                 # ClaimVerifier contracts & MockClaimVerifier
+│   │   ├── config.py                     # TC_-prefixed Pydantic Settings
+│   │   └── main.py                       # FastAPI app, lifespan safety checks, sanitized error handlers
+│   ├── tests/                            # Unit, failure-injection (M3), M6 corpus, & PG16 integration suites
+│   ├── alembic.ini
+│   ├── pyproject.toml
 │   ├── pytest.ini
-│   └── requirements.txt
-├── data/                 # Source registry & evidence matrix (no raw PDFs or patient data)
-├── docs/                 # Clinical specification, SRS, architecture decisions
-├── frontend/             # Reserved for future Next.js + TypeScript UI
-├── .gitignore
-├── docker-compose.yml
+│   └── requirements.txt                  # Pinned Python 3.12 dependencies
+├── data/
+│   ├── corpus/                           # minimal_cat_corpus.json & m6_retrieval_eval_set.json
+│   └── evidence_inventory.csv            # Master WP2 bibliographic & licence-status ledger
+├── docs/
+│   ├── frontend_api_contract.md          # Complete React + TypeScript + Vite integration contract
+│   ├── deployment_contract.md            # Runtime, env var, DB, readiness & CI contract
+│   ├── limitations.md                    # Deliberate Prototype v0.1 limitations statement
+│   ├── prototype_readiness_statement.md  # Verified vs partial vs pending milestone ledger
+│   ├── intended_use.md                   # Phase 0 intended-use & research boundary
+│   ├── scope_decision.md                 # ASH Topic 6 scope lock
+│   ├── regulatory_notes.md               # CDSCO / FDA regulatory framing
+│   ├── review_protocol.md                # WP7 clinician review protocol
+│   ├── phase1/                           # WP1–WP9 clinical & workflow specifications
+│   └── phase2/                           # Phase 2 architecture, audits, & failure-injection matrix CSV
+├── frontend/                             # Reserved for external React + TypeScript + Vite UI (M7)
+├── docker-compose.yml                    # Legacy reference placeholder (unused in Docker-independent workflow)
 └── README.md
 ```
 
-## Setup & Running Locally
+---
 
-### Prerequisites
+## Backend Setup (Docker-Independent, Python 3.12)
 
-- Python 3.12
-- Git
-- Docker & Docker Compose (optional, for containerized PostgreSQL + `pgvector` and backend)
-
-### 1. Backend Virtual Environment
-
+### 1. Create Virtual Environment & Install Dependencies
 From the repository root:
+
+```powershell
+python -m venv backend\.venv
+.\backend\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+.\backend\.venv\Scripts\python.exe -m pip check
+```
+
+*(Linux/macOS: `python3.12 -m venv backend/.venv && backend/.venv/bin/python -m pip install -r backend/requirements.txt`.)*
+
+### 2. Environment Configuration
+Copy `.env.example` to `.env` (never commit `.env` or real credentials) or export `TC_*` environment variables directly. See [deployment_contract.md](docs/deployment_contract.md) for all **27** `Settings` variables and defaults, including:
+- `TC_DATABASE_URL` (`postgresql+psycopg://...`)
+- `TC_REQUIRE_PGVECTOR=true` (enforces `vector >= 0.8.2, < 1.0.0` during migration and `GET /ready`)
+- `TC_ENABLE_MOCK_PIPELINE_ONLY=true`
+- `TC_ENABLE_LICENSED_CORPUS_RETRIEVAL=false` (set `true` to enable verified-only `SRC-ADD-008` BM25 retrieval)
+- `TC_ENABLE_CLINICAL_RULES_EXECUTION=false`
+- `TC_ENABLE_EXTERNAL_LLM_CALLS=false`
+
+### 3. Database & Migrations (PostgreSQL 16 + `pgvector >= 0.8.2`)
+Point `TC_DATABASE_URL` to an isolated PostgreSQL 16 instance with `pgvector` (`0.8.7` tested target) and run migrations prior to starting the API:
 
 ```powershell
 cd backend
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m alembic current
 ```
 
-*(On Linux/macOS: `source .venv/bin/activate`)*
-
-### 2. Run the Backend Server
-
-From `backend/` (with `.venv` activated, or invoking `.\.venv\Scripts\uvicorn.exe` directly):
-
-```powershell
-.\.venv\Scripts\uvicorn.exe app.main:app --reload --host 127.0.0.1 --port 8000
-```
-
-Available endpoints:
-- `GET /` — Service overview and research-prototype notice
-- `GET /health` — Service liveness check
-- `GET /docs` — Interactive OpenAPI documentation
-
-### 3. Run Tests
-
+### 4. Start the API Server
 From `backend/`:
 
 ```powershell
-.\.venv\Scripts\pytest.exe -v
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 4. Docker Compose (PostgreSQL 16 + pgvector 0.8.7 & Backend)
+Interactive OpenAPI docs are served at `http://127.0.0.1:8000/docs`.
 
-From the repository root:
+### 5. Running Tests & Static Checks
+From the repository root or `backend/`:
 
 ```powershell
-docker compose up --build
+.\backend\.venv\Scripts\python.exe -m ruff check backend
+.\backend\.venv\Scripts\python.exe -m pip check
+.\backend\.venv\Scripts\python.exe -m pytest backend/tests -v -rs
 ```
+
+- When `TC_TEST_DATABASE_URL` is unset locally, the 9 PostgreSQL integration tests in [test_postgres_integration.py](backend/tests/test_postgres_integration.py) **skip cleanly** without falling back to SQLite or touching any host PostgreSQL 18 instance.
+- To execute PostgreSQL integration tests directly, set `TC_TEST_DATABASE_URL` to an isolated test/CI database and `TC_REQUIRE_POSTGRES_INTEGRATION=true` (also executed automatically with zero skips in [ci.yml](.github/workflows/ci.yml)).
+
+---
+
+## API Overview & Synthetic Demo Data
+
+- **Health & Readiness:** `GET /`, `GET /health`, `GET /ready`
+- **Pipeline & Audit:** `POST /api/v1/cases/evaluate` (stateless legacy), `POST /api/v1/evaluations` (persisted), `GET /api/v1/evaluations/{audit_event_id}` (reconstructed), `GET /api/v1/cases/{synthetic_case_id}`, `GET /api/v1/cases/{synthetic_case_id}/audit`
+- **Frontend Contract & Synthetic Demo Payloads:** Complete React + TypeScript integration rules and validated JSON request/response examples covering `completed_mock_only`, `blocked_missing_data`, `refused`, and `degraded` are documented in [frontend_api_contract.md](docs/frontend_api_contract.md). Synthetic research corpus & mini-eval fixtures live in [minimal_cat_corpus.json](data/corpus/minimal_cat_corpus.json) and [m6_retrieval_eval_set.json](data/corpus/m6_retrieval_eval_set.json).
+
+---
+
+## Key Documentation & Governance References
+
+- **Limitations & Non-Clinical Boundaries:** [limitations.md](docs/limitations.md)
+- **Milestone Readiness Statement:** [prototype_readiness_statement.md](docs/prototype_readiness_statement.md)
+- **Frontend Integration Contract (M7 Handoff):** [frontend_api_contract.md](docs/frontend_api_contract.md)
+- **Deployment & Ops Contract (M5):** [deployment_contract.md](docs/deployment_contract.md)
+- **Failure-Injection Traceability Matrix (M3):** [phase2b1_failure_injection_matrix.csv](docs/phase2/phase2b1_failure_injection_matrix.csv)
+- **Clinical & Evidence Governance (Phase 0 / 1):** [intended_use.md](docs/intended_use.md), [scope_decision.md](docs/scope_decision.md), [regulatory_notes.md](docs/regulatory_notes.md), [review_protocol.md](docs/review_protocol.md)
